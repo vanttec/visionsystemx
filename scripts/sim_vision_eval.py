@@ -98,6 +98,8 @@ class SimVisionEval(Node):
 
         self.gz = None
         self.gz_fail_until = 0.0
+        self.gz_busy = threading.Event()
+        self.gz_markers_ok = False   # one Gazebo marker request in flight at a time
         # scripts/gz.py is installed next to this file and would shadow the gz package
         here = os.path.dirname(os.path.realpath(__file__))
         sys.path[:] = [d for d in sys.path if os.path.realpath(d or ".") != here]
@@ -210,6 +212,7 @@ class SimVisionEval(Node):
             matches, gt_ned = self.match()
             matched = [n for _, n, _ in matches if n]
             self.ever_mapped.update(matched)
+            self.seen.update(matched)   # mapped beyond view_range or hfov still counts as seen
             self.run_errs.extend(d for _, n, d in matches if n)
             del self.run_errs[:-50000]
             self.false_uuids.update(o.uuid for o, n, _ in matches if n is None)
@@ -322,7 +325,7 @@ class SimVisionEval(Node):
         self.marker_pub.publish(arr)
 
     def publish_gz(self, matches):
-        if time.time() < self.gz_fail_until:
+        if time.time() < self.gz_fail_until or self.gz_busy.is_set():
             return
         from gz.msgs10.marker_pb2 import Marker as GzMarker
         from gz.msgs10.marker_v_pb2 import Marker_V
@@ -330,14 +333,16 @@ class SimVisionEval(Node):
         mv = Marker_V()
 
         def gzm(ns, mid, mtype, rgb, a, life_ms):
-            m = GzMarker()
-            m.ns, m.id, m.action, m.type = ns, mid, GzMarker.ADD_MODIFY, mtype
+            # add() returns the element inside mv. append(m) would store a copy,
+            # and the pose and scale set after it would never reach Gazebo.
+            # Ids start at 1: Gazebo gives id 0 a new random id at each call.
+            m = mv.marker.add()
+            m.ns, m.id, m.action, m.type = ns, mid + 1, GzMarker.ADD_MODIFY, mtype
             m.visibility = GzMarker.GUI
             m.lifetime.sec, m.lifetime.nsec = life_ms // 1000, (life_ms % 1000) * 1000000
             for c in (m.material.ambient, m.material.diffuse):
                 c.r, c.g, c.b, c.a = rgb[0], rgb[1], rgb[2], a
             m.material.emissive.r, m.material.emissive.g, m.material.emissive.b = [0.5 * v for v in rgb]
-            mv.marker.append(m)
             return m
 
         for _, x, y, col in self.recent_dets[-60:]:
@@ -361,12 +366,25 @@ class SimVisionEval(Node):
                 for px, py in ((gx, gy), (tx, ty)):
                     pt = ln.point.add()
                     pt.x, pt.y, pt.z = px, py, 1.6
-        ok, _ = self.gz.request("/marker_array", mv, Marker_V, Boolean, 300)
-        if not ok:
-            # no Gazebo GUI (headless) or other partition: RViz still works
-            self.get_logger().warn("Gazebo GUI marker service not reachable, retry in 10 s",
-                                   throttle_duration_sec=30.0)
-            self.gz_fail_until = time.time() + 10.0
+        self.gz_busy.set()
+        threading.Thread(target=self._send_gz, args=(mv, Marker_V, Boolean), daemon=True).start()
+
+    def _send_gz(self, mv, Marker_V, Boolean):
+        # Blocking call in its own thread: the first request between containers
+        # takes ~0.8 s (service discovery), and a busy GUI answers late. A short
+        # timeout in the timer failed every call.
+        try:
+            ok, _ = self.gz.request("/marker_array", mv, Marker_V, Boolean, 2000)
+            if not ok:
+                # no Gazebo GUI (headless) or other partition: RViz still works
+                self.get_logger().warn("Gazebo GUI marker service not reachable, retry in 10 s",
+                                       throttle_duration_sec=30.0)
+                self.gz_fail_until = time.time() + 10.0
+            elif not self.gz_markers_ok:
+                self.gz_markers_ok = True
+                self.get_logger().info("drawing detections in the Gazebo window")
+        finally:
+            self.gz_busy.clear()
 
     def report(self):
         with self.lock:
