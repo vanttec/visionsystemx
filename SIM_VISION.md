@@ -25,6 +25,7 @@ Gazebo gives wave motion: the boat pitches and rolls, and the buoys bob and drif
 - Motion blur from the boat rotation during the exposure.
 - Sun glitter on the water and veiling glare.
 - Water drops on the lens (harsh profile only).
+- Lens distortion with the calibrated C920 coefficients (`real` and `harsh`). The degraded image and its `camera_info` carry the same plumb_bob model.
 - MJPEG compression, like the C920 stream.
 - USB latency with jitter, and dropped frames.
 
@@ -33,8 +34,9 @@ It adds these LiDAR problems:
 - Fewer returns at long range.
 - Spray and wave clutter near the hull.
 - A small LiDAR-camera mount misalignment, like a calibration error.
+- The 100 ms sweep of a VLP-16. Gazebo gives an instant scan, so the node bends it with the boat motion during the sweep and writes the per-point `time` field like the Velodyne driver. The sweep seam sits at -7 deg, inside the camera view, as on the boat.
 
-`sim_bbox_detector.py` misses small targets (a logistic curve on the box height in pixels) and targets cut by the image edge. It also misses near targets sometimes, moves the box corners, confuses classes, adds false positives on the water, and adds inference latency.
+`sim_bbox_detector.py` misses small targets (a logistic curve on the box height in pixels) and targets cut by the image edge. It also misses near targets sometimes, moves the box corners, confuses classes, adds false positives on the water, and adds inference latency. The degrader publishes what it did to each frame on `/sim/camera/quality`. The detector uses it: motion blur, bad exposure and glare lower the detection chance, and a target behind a water drop is mostly missed. The box edges go through the same lens model as the image.
 
 `quat_conversion_node` adds a GNSS position error and a heading bias that wander slowly (first-order Gauss-Markov), like a real INS.
 
@@ -83,8 +85,30 @@ Launch arguments of `sim_vision.launch.py`:
 | `engine_path` | TensorRT engine built for this GPU | `/vanttec/usv/yoloModels/SARASOTA_5060.engine` |
 | `localization`, `register`, `rviz` | `true`, `false` | `true` |
 | `gz_partition` | same value as `GZ_PARTITION` in the Gazebo container | `vanttec` |
+| `use_sim_time` | `true`, `false` | `true` |
 
 If you set `detector:=yolo`, the real model runs on the rendered image. The Gazebo buoys are plain colored shapes, so a model trained on real photos can miss them. Use `synthetic` for mission tests, and `yolo` to see how the model reacts to the render.
+
+## Timing
+
+Gazebo on this machine runs at 0.35 to 1.0 times real time. On the wall clock, the sensor stamps and the arrival times then disagree by a changing amount. Every sim node therefore runs on the Gazebo clock: the bridge in `vanttec_usv_gz` (`config/bridge_config.yaml`) carries `/clock`, and `sim_vision.launch.py` sets `use_sim_time` for all nodes. Your mission nodes must also run with `use_sim_time:=true`.
+
+`tools/sim_timing_probe.py` prints, for each stream, the arrival time minus the Gazebo capture stamp. On the vision course, boxes arrive 34 ms after capture, images 22 ms, clouds 12 ms, and the pose lags Gazebo by 10 ms.
+
+`lidar_bbox_range_node.py` handles the timing like this:
+
+1. It keeps 3 s of boat poses from `/usv/state/pose`.
+2. It gives each LiDAR point its own time: the cloud stamp plus the point `time` field. It moves each point from the pose at that time (de-skew).
+3. It finds the image capture time as the box arrival minus `detection_latency_s`. It moves all points to the boat pose at that time, and ranges the box there.
+4. It moves the result to the boat pose of now, so the register gets the object where it is now.
+
+Set these values in the `timing:` section of `config/fusion.yaml` for the boat, and in the profiles for the simulator:
+
+| Parameter | Meaning | Boat | Simulator |
+|---|---|---|---|
+| `detection_latency_s` | Image capture to box arrival (camera, USB and YOLO) | 0.0, not measured | detector latency + 0.02 s |
+| `lidar_latency_s` | Cloud arrival minus capture, used only if the cloud stamp is off by more than 1 s | 0.0 | 0.0 |
+| `deskew` | Use the per-point `time` field | `true` | `true` |
 
 ## See where the detections land
 
@@ -102,10 +126,12 @@ In the Gazebo window, `sim_vision_eval.py` draws the same detections (small sphe
 `sim_vision_eval.py` writes a summary every 5 s to the log and to `/sim_vision/stats`:
 
 ```
-NOW map 7: matched 5 (err mean 0.45, max 0.74 m), dup 1, false 1 | RUN mapped 12/12 seen, err mean 0.66 p95 1.32 max 1.49 m, false ids 19, max dup 9, never mapped none | pose drift 0.86 m
+NOW map 7: matched 5 (err mean 0.45, max 0.74 m), dup 1, false 1 | RUN mapped 12/12 seen, err mean 0.66 p95 1.32 max 1.49 m, false ids 19, max dup 9, never mapped none | pose drift 0.86 m | DET n 1225 err mean 0.13 p95 0.41 fwd bias +0.05 right bias +0.02 m | DET turning n 274 err mean 0.26 ...
 ```
 
-`NOW` is the current register map. `RUN` covers the whole run: the register forgets an obstacle that it did not see for 30 s (`tracking_lifetime`). The error is measured in the frame that the boat believes. The planner meets this error when it steers toward that obstacle.
+`NOW` is the current register map. `RUN` covers the whole run: the register forgets an obstacle that it did not see for 30 s (`tracking_lifetime`). The error is measured in the frame that the boat believes. The planner meets this error when it steers toward that obstacle. `DET` is the error of each ranged detection before the register, along the heading (`fwd`) and across it (`right`). `DET turning` keeps only detections made while the boat turned faster than 10 deg/s.
+
+Buoys inside another model, such as the challenge models of `rb25.sdf`, also count. The node reads the model tree from Gazebo and composes the nested poses.
 
 ## Frames
 
@@ -157,7 +183,24 @@ Results on the bag of 13 November 2026:
 That bag has two problems for any timing work:
 
 - The recorder fell behind (raw images) and lost 218 s of the 316 s of SBG data. Topics arrive up to 10 s late. Use the header stamps, never the bag receive times.
-- `/usv/state/pose` (Pose2D) has no header stamp. The tools rebuild it from `/sbg/ekf_nav` and `/sbg/ekf_euler`: pose theta is the SBG NED yaw, and x, y are north and east plus a fixed offset.
+## Results with the timing fixes (7 December 2026)
+
+Each run used the `real` profile with INS noise off. The boat first turned in place for two full turns each way at about 30 deg/s, then drove one lap. "Before" is the node of the table above, with scan compensation but on the wall clock. "After" is the same run on the Gazebo clock, with de-skew and the image-time alignment.
+
+| Value | Before | After |
+|---|---|---|
+| Detection error, mean / p95 | 0.25 / 0.77 m | 0.15 / 0.50 m |
+| Forward bias | +0.12 m | +0.01 m |
+| Detection error while turning, mean / p95 | 0.49 / 1.22 m | 0.18 / 0.42 m |
+| Map error, mean | 0.58 m | 0.34 m |
+| False ids | 35 | 12 |
+| Max duplicates | 9 | 3 |
+
+The 0.17 m forward bias of the earlier runs came from the wall clock: Gazebo ran slower than real time, so the stamps and the poses did not match. On the Gazebo clock, an `ideal` lap has a forward bias of 0.00 m and a mean detection error of 0.13 m.
+
+## Pose without a stamp
+
+`/usv/state/pose` (Pose2D) has no header stamp. The tools rebuild it from `/sbg/ekf_nav` and `/sbg/ekf_euler`: pose theta is the SBG NED yaw, and x, y are north and east plus a fixed offset.
 
 ## Measure the profile on the boat
 
@@ -188,10 +231,7 @@ The camera latency needs a separate test. Point the camera at a screen that show
 
 ## Known limits
 
-- Buoys nested inside another model (the challenge models of `rb25.sdf`) have no ground truth. Give each buoy its own `<include>` with a name, as in `vision_course.sdf`.
-- About 0.17 m of forward bias remains while moving. A likely cause is that the node times each scan by its arrival, not by its capture, so the scan is older than the pose used to move it.
-- The LiDAR scan is instant in Gazebo. A real VLP-16 sweep takes 100 ms, so a fast turn bends the real cloud.
-- In a fast turn the box and the LiDAR disagree. A YOLO box shows the scene at image capture, but `lidar_bbox_range` aligns the scans to the pose when the box arrives. At 20 deg/s and about 0.2 s of camera plus YOLO delay, the boat turns 4 deg in between, and the LiDAR points miss the box. The fix is to align to the image capture time. That needs the image stamp in `/yolo/detections` (today the YOLO node stamps its output time) and a measured camera latency.
-- No lens distortion: the sim camera publishes zero distortion, and the boxes come from an ideal pinhole.
-- In `synthetic` mode the detector errors do not depend on the actual degraded frame. The profile ties the two together on average.
-- The numbers in `sim_realism_real.yaml` and the INS noise are estimates. Measure them on the boat and update them.
+- The numbers in `sim_realism_real.yaml` and the INS noise drift time are estimates. Measure them on the boat (see above) and update them.
+- On the boat, `detection_latency_s` is 0.0 until you measure it. Until then the boat code aligns the LiDAR to the box arrival time, which is the old behavior. Use the screen-clock test above, then add the YOLO inference time.
+- In `synthetic` mode the detector errors follow the degraded frame through `/sim/camera/quality`, but only through a model. Only `detector:=yolo` sees the real pixels.
+- Gazebo does not render text markers. The error text shows only in RViz.

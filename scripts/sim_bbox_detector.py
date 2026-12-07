@@ -18,6 +18,11 @@ This node makes the boxes behave like a real detector:
   - false positives appear on the water (glare, wakes, debris)
   - latency: set it to camera latency + inference, since the real YOLO sees
     the frame after the USB delay. Stamp taken at output like the real node
+  - the frame that sim_sensor_degrader made (/sim/camera/quality): motion blur,
+    bad exposure and glare lower the detection chance, a water drop on the
+    lens hides what is behind it
+  - lens distortion: the Gazebo boxes are for an ideal pinhole, so the box
+    edges go through the same lens model as the degraded image
 
 Use detector:=yolo in sim_vision.launch.py to run the real TensorRT model on
 the rendered images instead.
@@ -30,6 +35,8 @@ from collections import deque
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from sensor_msgs.msg import CameraInfo
+from std_msgs.msg import Float32MultiArray
 from vision_msgs.msg import Detection2DArray
 
 from usv_interfaces.msg import Zbbox, ZbboxArray
@@ -64,6 +71,17 @@ class SimBboxDetector(Node):
             a, b, prob = item.split(":")
             self.confusion.setdefault(int(a), []).append((int(b), float(prob)))
         self.rng = np.random.default_rng(int(p("seed", 0)) or None)
+        # degraded-frame coupling (1 = no effect at that level)
+        self.blur_tol = p("blur_tolerance", 0.5)            # blur = this x box width halves p
+        self.exposure_tol = p("exposure_tolerance", 0.6)    # |log gain| scale
+        self.drop_factor = p("lens_drop_detect_factor", 0.3)
+        self.quality = None
+        self.dist = np.array(list(p("distortion", [0.0, 0.0, 0.0, 0.0, 0.0])), np.float64)
+        self.K = None
+        self.create_subscription(Float32MultiArray, p("quality_topic", "/sim/camera/quality"),
+                                 lambda m: setattr(self, "quality", list(m.data)), 5)
+        self.create_subscription(CameraInfo, p("camera_info_topic", "/sim/camera/camera_info"),
+                                 self.on_info, 5)
 
         self.queue = deque()
         self.create_subscription(Detection2DArray, in_topic, self.on_boxes, 10)
@@ -73,6 +91,45 @@ class SimBboxDetector(Node):
             f"sim_bbox_detector: {in_topic} -> {out_topic}, h50 {self.h50} px, "
             f"p_max {self.p_max}, FP/frame {self.fp_rate}, latency {self.latency*1e3:.0f} ms")
 
+    def on_info(self, msg: CameraInfo):
+        self.K = np.array(msg.k, np.float64).reshape(3, 3)
+
+    def distort_box(self, x0, y0, x1, y1):
+        """Box of the pinhole render -> box in the distorted image (edges sampled)."""
+        if not np.any(self.dist) or self.K is None:
+            return x0, y0, x1, y1
+        s = np.linspace(0.0, 1.0, 9)
+        u = np.concatenate([x0 + (x1 - x0) * s, x0 + (x1 - x0) * s, np.full(9, x0), np.full(9, x1)])
+        v = np.concatenate([np.full(9, y0), np.full(9, y1), y0 + (y1 - y0) * s, y0 + (y1 - y0) * s])
+        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
+        x, y = (u - cx) / fx, (v - cy) / fy
+        k1, k2, p1, p2, k3 = self.dist
+        r2 = x * x + y * y
+        rad = 1 + k1 * r2 + k2 * r2 ** 2 + k3 * r2 ** 3
+        xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+        yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+        ud, vd = xd * fx + cx, yd * fy + cy
+        return ud.min(), vd.min(), ud.max(), vd.max()
+
+    def frame_factor(self, x0, y0, x1, y1):
+        """How much the degraded frame lowers the detection chance of this box."""
+        q = self.quality
+        if not q:
+            return 1.0
+        _, blur_px, log_gain, glare, n_drops = q[:5]
+        w = max(x1 - x0, 1.0)
+        f = 1.0 / (1.0 + (blur_px / (self.blur_tol * w)) ** 2) if self.blur_tol > 0 else 1.0
+        if self.exposure_tol > 0:
+            f *= math.exp(-(log_gain / self.exposure_tol) ** 2)
+        f *= 1.0 - glare
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        for i in range(int(n_drops)):
+            dx_, dy_, r = q[5 + 3 * i:8 + 3 * i]
+            if math.hypot(cx - dx_, cy - dy_) < r:
+                f *= self.drop_factor
+                break
+        return f
+
     def p_detect(self, x0, y0, x1, y1):
         h = y1 - y0
         if h < self.min_box_px or (x1 - x0) < self.min_box_px:
@@ -80,7 +137,7 @@ class SimBboxDetector(Node):
         p = self.p_max / (1.0 + math.exp(-(h - self.h50) / self.h_slope))
         if x0 <= 1 or y0 <= 1 or x1 >= self.img_w - 2 or y1 >= self.img_h - 2:
             p *= self.edge_factor
-        return p
+        return p * self.frame_factor(x0, y0, x1, y1)
 
     def confuse(self, cls):
         r = self.rng.random()
@@ -111,7 +168,7 @@ class SimBboxDetector(Node):
                 continue  # water (64), hull, anything that is not a YOLO class
             cx, cy = det.bbox.center.position.x, det.bbox.center.position.y
             w, h = det.bbox.size_x, det.bbox.size_y
-            x0, y0, x1, y1 = cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+            x0, y0, x1, y1 = self.distort_box(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
             p = self.p_detect(x0, y0, x1, y1)
             if self.rng.random() >= p:
                 continue

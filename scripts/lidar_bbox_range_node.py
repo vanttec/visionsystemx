@@ -115,24 +115,82 @@ def pointcloud2_to_xyz(cloud_msg: PointCloud2) -> np.ndarray:
     return xyz[valid].astype(np.float32)
 
 
+def pointcloud2_to_xyz_time(cloud_msg: PointCloud2):
+    """Like pointcloud2_to_xyz, plus the per-point "time" field of the VLP-16
+    driver (seconds relative to the stamp, -0.1..0: the stamp is the end of
+    the sweep). Returns (xyz (N,3) float32, t (N,) float32 or None)."""
+    names = {f.name: f for f in cloud_msg.fields}
+    if "time" not in names or names["time"].datatype != 7:  # 7 = FLOAT32
+        return pointcloud2_to_xyz(cloud_msg), None
+    n = cloud_msg.width * cloud_msg.height
+    step = cloud_msg.point_step
+    raw = np.frombuffer(cloud_msg.data, dtype=np.uint8).reshape(n, step)
+    col = lambda k: raw[:, names[k].offset:names[k].offset + 4].copy().view(np.float32).reshape(-1)
+    xyz = np.stack([col("x"), col("y"), col("z")], axis=1)
+    t = col("time")
+    valid = np.isfinite(xyz).all(axis=1) & np.isfinite(t)
+    return xyz[valid], t[valid]
+
+
+class PoseHistory:
+    """Recent /usv/state/pose samples by arrival time, interpolated at any
+    time inside the window (Pose2D has no stamp; the INS pose arrives within
+    a few ms)."""
+
+    def __init__(self, keep_s=3.0, max_extrapolate_s=0.06):
+        self.keep_s, self.max_ext = keep_s, max_extrapolate_s
+        self.buf = deque()
+        self._arr = None
+
+    def add(self, t, x, y, theta):
+        self.buf.append((t, x, y, theta))
+        while self.buf and t - self.buf[0][0] > self.keep_s:
+            self.buf.popleft()
+        self._arr = None
+
+    def latest(self):
+        return self.buf[-1] if self.buf else None
+
+    def at(self, t):
+        """Pose (x, y, theta) at time t (scalar or array), or None when t is
+        before the window or newer than the last sample + max_extrapolate_s."""
+        if len(self.buf) < 2:
+            return None
+        if self._arr is None:
+            a = np.array(self.buf, dtype=np.float64)
+            a[:, 3] = np.unwrap(a[:, 3])
+            self._arr = a
+        a = self._arr
+        tt = np.asarray(t, dtype=np.float64)
+        if tt.min() < a[0, 0] or tt.max() > a[-1, 0] + self.max_ext:
+            return None
+        return tuple(np.interp(tt, a[:, 0], a[:, k]) for k in (1, 2, 3))
+
+
+def boat_to_boat(fwd, right, pose_from, pose_to):
+    """Object (x forward, y right) seen from the boat at pose_from, expressed
+    from the boat at pose_to. Same NED convention as local_to_global."""
+    xf, yf, tf = pose_from
+    xt, yt, tt = pose_to
+    dx = xf - xt + fwd * np.cos(tf) - right * np.sin(tf)
+    dy = yf - yt + fwd * np.sin(tf) + right * np.cos(tf)
+    return dx * np.cos(tt) + dy * np.sin(tt), -dx * np.sin(tt) + dy * np.cos(tt)
+
+
 def compensate_scan(xyz, pose_scan, pose_ref):
     """Move a LiDAR scan taken at pose_scan into the LiDAR frame at pose_ref.
 
     Poses are (x north, y east, theta NED yaw) like /usv/state/pose. Points are
-    (x forward, y left, z up). A static buoy then has the same coordinates in
+    (x forward, y left, z up). pose_scan may hold one array per point (each
+    point at its own firing time: sweep de-skew). A static buoy then has the same coordinates in
     every buffered scan, so merging scans while the boat moves does not stretch
     the range. shortcut: assumes the LiDAR axes match the boat and ignores the
     LiDAR-to-INS lever arm (a few cm in a turn); add it if turns show a bias.
     """
-    xs, ys, ts = pose_scan
-    xr, yr, tr = pose_ref
-    fwd, right = xyz[:, 0], -xyz[:, 1]
-    # scan frame -> world, same transform as global_obstacle_register local_to_global
-    dx = xs - xr + fwd * np.cos(ts) - right * np.sin(ts)
-    dy = ys - yr + fwd * np.sin(ts) + right * np.cos(ts)
+    fwd, right = boat_to_boat(xyz[:, 0], -xyz[:, 1], pose_scan, pose_ref)
     out = xyz.copy()
-    out[:, 0] = dx * np.cos(tr) + dy * np.sin(tr)
-    out[:, 1] = -(-dx * np.sin(tr) + dy * np.cos(tr))
+    out[:, 0] = fwd
+    out[:, 1] = -right
     return out
 
 
@@ -208,12 +266,24 @@ class LidarBboxRangeNode(Node):
         self.img_h = int(cam_cfg.get("image_height", 720))
         self.got_camera_info = False
 
-        self.cloud_buf: deque = deque(maxlen=max(1, self.accum_scans))  # (xyz, pose or None)
-        # Boat pose to merge scans without stretching ranges while moving. Without
-        # a fresh pose the scans are merged as they are (old behavior).
+        # (xyz, per-point time or None, capture end time [s, node clock])
+        self.cloud_buf: deque = deque(maxlen=max(1, self.accum_scans))
+        # Boat pose history: every buffered scan (and every point, with the
+        # VLP-16 time field) is moved to the boat pose at image capture. Without
+        # poses the scans are merged as they are (old behavior).
         self.pose_topic = self.declare_parameter("pose_topic", "/usv/state/pose").value
-        self.pose = None
-        self.pose_time = None
+        self.poses = PoseHistory()
+        timing_cfg = cfg.get("timing", {})
+        # Scan capture time: the cloud stamp when it is on this node's clock
+        # (VLP-16 driver on the same computer), else arrival - lidar_latency_s.
+        self.lidar_latency = float(self.declare_parameter(
+            "lidar_latency_s", float(timing_cfg.get("lidar_latency_s", 0.0))).value)
+        # Image capture to box arrival here (camera USB + YOLO). The YOLO node
+        # stamps its output time, so the image time is arrival - this.
+        self.det_latency = float(self.declare_parameter(
+            "detection_latency_s", float(timing_cfg.get("detection_latency_s", 0.0))).value)
+        self.deskew = bool(self.declare_parameter(
+            "deskew", bool(timing_cfg.get("deskew", True))).value)
         self.cloud_time = None
         self._logged_first_cloud = False
         self.latest_image = None
@@ -246,19 +316,18 @@ class LidarBboxRangeNode(Node):
 
     # --- subscribers ---
     def _on_cloud(self, msg: PointCloud2):
-        xyz = pointcloud2_to_xyz(msg)
+        xyz, t_rel = pointcloud2_to_xyz_time(msg)
         if xyz.shape[0] == 0:
             return
-        # NOTE: arrival time, not header.stamp. Gazebo bridges stamp with
-        # sim time while this node runs on wall clock; comparing header
-        # stamps would report ages of decades and discard every cloud.
-        # Arrival-based freshness is valid for Velodyne drivers too
-        # (driver stamps with system time at capture).
+        # Freshness uses the arrival time (a bag or a sim clock gives stamps
+        # far from this node's clock). The capture time for motion
+        # compensation uses the stamp when it is on this clock.
         now = self.get_clock().now()
-        t = now.to_msg()
-        fresh = self.pose_time is not None and (now - self.pose_time).nanoseconds < 0.2e9
-        self.cloud_buf.append((xyz, self.pose if fresh else None))
-        self.cloud_time = t
+        now_s = now.nanoseconds * 1e-9
+        stamp_s = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        t_end = stamp_s if abs(now_s - stamp_s) < 1.0 else now_s - self.lidar_latency
+        self.cloud_buf.append((xyz, t_rel if self.deskew else None, t_end))
+        self.cloud_time = now.to_msg()
         if not self._logged_first_cloud:
             self._logged_first_cloud = True
             self.get_logger().info(
@@ -266,8 +335,7 @@ class LidarBboxRangeNode(Node):
                 f"(buffered scans: {len(self.cloud_buf)})")
 
     def _on_pose(self, msg: Pose2D):
-        self.pose = (msg.x, msg.y, msg.theta)
-        self.pose_time = self.get_clock().now()
+        self.poses.add(self.get_clock().now().nanoseconds * 1e-9, msg.x, msg.y, msg.theta)
 
     def _on_camera_info(self, msg: CameraInfo):
         if self.use_camera_info:
@@ -284,19 +352,22 @@ class LidarBboxRangeNode(Node):
         self.latest_image = img[..., ::-1].copy() if msg.encoding == "rgb8" else img.copy()
 
     # --- core ---
-    def _project_cached(self):
-        """Transform + project buffered clouds. Returns (uv (M,2), z_cam (M,))."""
+    def _project_cached(self, ref):
+        """Transform + project buffered clouds into the camera at boat pose ref
+        (None: merge the scans as they are). Returns (uv (M,2), z_cam (M,))."""
         if not self.cloud_buf:
             return None, None
-        # Align to the pose now: global_obstacle_register places this detection
-        # with the current pose, and the boat moved since the newest scan.
-        now = self.get_clock().now()
-        fresh = self.pose_time is not None and (now - self.pose_time).nanoseconds < 0.2e9
-        ref = self.pose if fresh and self.cloud_buf[-1][1] is not None else None
-        if ref is None:  # no fresh pose (e.g. a bag without it): merge as before
-            scans = [xyz for xyz, _ in self.cloud_buf]
-        else:
-            scans = [compensate_scan(xyz, pose, ref) for xyz, pose in self.cloud_buf if pose is not None]
+        scans = []
+        for xyz, t_rel, t_end in self.cloud_buf:
+            if ref is None:
+                scans.append(xyz)
+                continue
+            t = t_end if t_rel is None else t_end + t_rel.astype(np.float64)
+            pose = self.poses.at(t)
+            if pose is not None:   # a scan older than the pose history is dropped
+                scans.append(compensate_scan(xyz.astype(np.float64), pose, ref))
+        if not scans:
+            return None, None
         xyz_lidar = np.concatenate(scans, axis=0).astype(np.float64)
         n = xyz_lidar.shape[0]
         homo = np.hstack([xyz_lidar, np.ones((n, 1))])
@@ -364,7 +435,17 @@ class LidarBboxRangeNode(Node):
             self._publish_padded(pub, self._ignores_for(msg))
             return
 
-        proj = self._project_cached()
+        # Range in the boat frame at image capture (the box shows that moment),
+        # then express the object from the boat now: global_obstacle_register
+        # places it with the current pose.
+        now_s = now.nanoseconds * 1e-9
+        ref = self.poses.at(now_s - self.det_latency)
+        cur = self.poses.at(now_s)
+        if ref is None or cur is None:
+            ref = cur = None
+        else:
+            ref, cur = tuple(map(float, ref)), tuple(map(float, cur))
+        proj = self._project_cached(ref)
         if proj[0] is None:
             self.get_logger().debug(f"[{kind}] projection empty (no front points)")
             self._publish_padded(pub, self._ignores_for(msg))
@@ -395,8 +476,11 @@ class LidarBboxRangeNode(Node):
             else:
                 u_c = (box.x0 + box.x1) / 2.0
                 z_c = z_med + self.surface_to_center   # front face -> center, along the ray
-                obj.x = float(z_c + self.cam_x)                        # forward
-                obj.y = float((u_c - cx) * z_c / fx + self.cam_y)      # right
+                fwd = z_c + self.cam_x                                 # forward
+                right = (u_c - cx) * z_c / fx + self.cam_y             # right
+                if ref is not None:
+                    fwd, right = boat_to_boat(fwd, right, ref, cur)
+                obj.x, obj.y = float(fwd), float(right)
                 if not (np.isfinite(obj.x) and np.isfinite(obj.y)):
                     obj.x, obj.y = 0.0, 0.0
                     obj.type = "ignore"

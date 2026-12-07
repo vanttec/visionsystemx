@@ -51,6 +51,15 @@ boat:
   camera_position: [0.0, 0.0]    # camera from the SBG, x forward, y right [m]
   surface_to_center_m: 0.0       # ~0.15 for 0.3 m buoys: LiDAR hits the front face
 
+# Timing for motion compensation (lidar_bbox_range). The scan capture time is
+# the VLP-16 stamp (same computer); each point uses its "time" field (deskew).
+# detection_latency_s: image capture -> boxes at lidar_bbox_range (C920 USB +
+# YOLO). TODO: measure it (SIM_VISION.md). 0 = align to box arrival (old).
+timing:
+  detection_latency_s: 0.0
+  lidar_latency_s: 0.0    # only used when the cloud stamp is on another clock (bag)
+  deskew: true
+
 # T_lidar_to_cam from collect_calib_pairs.py + calibrate_lidar_camera.py
 # (17 board pairs, 15 inliers, 1.5 px mean reprojection). LiDAR sits
 # ~11 cm above and ~10 cm behind the camera, matching the tape measure.

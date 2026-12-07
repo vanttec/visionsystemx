@@ -27,6 +27,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.actions import SetParameter
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -46,7 +47,11 @@ def generate_launch_description():
         DeclareLaunchArgument('register', default_value='true'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('gz_partition', default_value='vanttec'),
+        # Gazebo clock (bridged /clock): delays and lifetimes in world time, so the
+        # results do not depend on the real-time factor of this computer
+        DeclareLaunchArgument('use_sim_time', default_value='true'),
     ]
+    sim_time = SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time'))
 
     degrader = Node(
         package='visionsystemx', executable='sim_sensor_degrader.py',
@@ -72,7 +77,7 @@ def generate_launch_description():
     lidar_range = Node(
         package='visionsystemx', executable='lidar_bbox_range_node.py',
         name='lidar_bbox_range', output='screen',
-        parameters=[{'config_file': 'fusion_sim.yaml', 'enable_debug': True}],
+        parameters=[profile, {'config_file': 'fusion_sim.yaml', 'enable_debug': True}],
         additional_env={'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1'},
     )
 
@@ -107,5 +112,5 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('rviz')),
     )
 
-    return LaunchDescription(args + [degrader, synthetic, yolo, lidar_range,
+    return LaunchDescription(args + [sim_time, degrader, synthetic, yolo, lidar_range,
                                      localization, register, evaluator, lidar_tf, rviz])

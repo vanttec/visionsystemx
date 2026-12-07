@@ -59,6 +59,18 @@ def quat_yaw(x, y, z, w):
     return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
+def quat_mul(a, b):
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return (aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw)
+
+
+def quat_rotate(q, v):
+    w, x, y, z = quat_mul(quat_mul(q, (0.0, *v)), (q[0], -q[1], -q[2], -q[3]))
+    return (x, y, z)
+
+
 class SimVisionEval(Node):
     def __init__(self):
         super().__init__("sim_vision_eval")
@@ -86,6 +98,9 @@ class SimVisionEval(Node):
         # tracking_lifetime, so the current map alone hides earlier errors
         self.ever_mapped = set()
         self.run_errs = []
+        self.det_errs = []          # per ranged detection: (fwd err, right err, |yaw rate| deg/s)
+        self.yaw_rate = 0.0         # believed pose, deg/s, smoothed
+        self.last_pose_t = None
         self.false_uuids = set()
         self.max_dup = 0
 
@@ -97,6 +112,10 @@ class SimVisionEval(Node):
         self.create_subscription(ObjectList, "/obj_list_global", self.on_register, 10)
 
         self.gz = None
+        # Gazebo model tree from /world/<w>/scene/info: nested models (buoys inside
+        # a challenge model) get poses relative to their parent in pose/info
+        self.tree = None              # (parent id by model id, name by id, scene pose by id)
+        self.tree_retry = 0.0
         self.gz_fail_until = 0.0
         self.gz_busy = threading.Event()
         self.gz_markers_ok = False   # one Gazebo marker request in flight at a time
@@ -121,25 +140,81 @@ class SimVisionEval(Node):
             f"GZ_PARTITION={os.environ.get('GZ_PARTITION', '(unset)')}")
 
     # --- inputs ---
+    def load_tree(self):
+        """Read the model tree once (thread). Retried from on_timer until it works."""
+        try:
+            from gz.msgs10.empty_pb2 import Empty
+            from gz.msgs10.scene_pb2 import Scene
+            ok, sc = self.gz.request(f"/world/{self.world}/scene/info", Empty(), Empty, Scene, 3000)
+            if not ok:
+                return
+            parent, names, poses = {}, {}, {}
+
+            def walk(m, par):
+                names[m.id] = m.name
+                poses[m.id] = m.pose
+                if par is not None:
+                    parent[m.id] = par
+                for c in m.model:
+                    walk(c, m.id)
+            for m in sc.model:
+                walk(m, None)
+            # buoys: matching names, minus a matching model that holds buoys (the challenge)
+            holders = {parent[c] for c in parent if self.gt_regex.search(names[c])}
+            self.gt_ids = {i for i, n in names.items() if self.gt_regex.search(n) and i not in holders}
+            self.tree = (parent, names, poses)
+            self.get_logger().info(f"Gazebo model tree: {len(names)} models, {len(parent)} nested")
+        finally:
+            self.tree_retry = time.time() + 10.0
+
     def on_gz_poses(self, msg):
-        # pose/info lists links and visuals too; top-level models come with their world pose
         gt = {}
         boat = None
-        for ps in msg.pose:
-            if ps.name == self.boat:
-                o = ps.orientation
-                boat = (ps.position.x, ps.position.y, quat_yaw(o.x, o.y, o.z, o.w))
-            elif self.gt_regex.search(ps.name):
-                gt[ps.name] = (ps.position.x, ps.position.y, ps.position.z)
+        if self.tree is None:
+            # no tree yet: top-level models only (pose/info gives them in the world frame)
+            for ps in msg.pose:
+                if ps.name == self.boat:
+                    o = ps.orientation
+                    boat = (ps.position.x, ps.position.y, quat_yaw(o.x, o.y, o.z, o.w))
+                elif self.gt_regex.search(ps.name):
+                    gt[ps.name] = (ps.position.x, ps.position.y, ps.position.z)
+        else:
+            parent, names, scene_poses = self.tree
+            local = {ps.id: ps for ps in msg.pose}
+            cache = {}
+
+            def world(i):
+                # pose of model i in the world: parent world pose composed with its local pose
+                if i in cache:
+                    return cache[i]
+                ps = local.get(i, scene_poses.get(i))   # static children: pose from the scene
+                p = (ps.position.x, ps.position.y, ps.position.z)
+                q = (ps.orientation.w, ps.orientation.x, ps.orientation.y, ps.orientation.z)
+                if i in parent:
+                    pp, pq = world(parent[i])
+                    r = quat_rotate(pq, p)
+                    p = (pp[0] + r[0], pp[1] + r[1], pp[2] + r[2])
+                    q = quat_mul(pq, q)
+                cache[i] = (p, q)
+                return cache[i]
+            for i, name in names.items():
+                if name == self.boat:
+                    p, q = world(i)
+                    boat = (p[0], p[1], quat_yaw(q[1], q[2], q[3], q[0]))
+                elif i in self.gt_ids:
+                    gt[name] = world(i)[0]
         with self.lock:
-            # shortcut: buoys nested inside another model (rb25 challenges) come with
-            # poses relative to their parent and are skipped; give each buoy its own <include>
             self.gt = gt
             if boat:
                 self.boat_gt = boat
 
     def on_pose(self, msg: Pose2D):
         with self.lock:
+            t = self.get_clock().now().nanoseconds * 1e-9   # sim time with use_sim_time
+            if self.pose is not None and self.last_pose_t is not None and t - self.last_pose_t > 1e-3:
+                d = math.atan2(math.sin(msg.theta - self.pose.theta), math.cos(msg.theta - self.pose.theta))
+                self.yaw_rate += 0.2 * (math.degrees(d) / (t - self.last_pose_t) - self.yaw_rate)
+            self.last_pose_t = t
             self.pose = msg
             if self.boat_gt is None:
                 return
@@ -166,6 +241,13 @@ class SimVisionEval(Node):
                 x = self.pose.x + o.x * c - o.y * s
                 y = self.pose.y + o.x * s + o.y * c
                 self.recent_dets.append((now, x, y, o.color))
+                # error of this detection against the nearest true buoy, in the boat frame
+                if self.offset is not None and self.gt:
+                    gx, gy = min((self.gz_to_ned(v[0], v[1]) for v in self.gt.values()),
+                                 key=lambda g: math.hypot(g[0] - x, g[1] - y))
+                    ex, ey = x - gx, y - gy
+                    if math.hypot(ex, ey) <= self.match_radius:
+                        self.det_errs.append((ex * c + ey * s, -ex * s + ey * c, abs(self.yaw_rate)))
             self.recent_dets = [d for d in self.recent_dets if now - d[0] < 2.0]
 
     def on_register(self, msg: ObjectList):
@@ -209,6 +291,9 @@ class SimVisionEval(Node):
             if self.offset is None or self.boat_gt is None:
                 return
             self.update_seen()
+            if self.tree is None and self.gz is not None and time.time() > self.tree_retry:
+                self.tree_retry = time.time() + 60.0   # load_tree sets 10 s when it ends
+                threading.Thread(target=self.load_tree, daemon=True).start()
             matches, gt_ned = self.match()
             matched = [n for _, n, _ in matches if n]
             self.ever_mapped.update(matched)
@@ -386,6 +471,18 @@ class SimVisionEval(Node):
         finally:
             self.gz_busy.clear()
 
+    def det_summary(self):
+        """Per-detection error before the register: all, and while turning > 10 deg/s."""
+        out = ""
+        for name, sel in (("DET", lambda r: True), ("DET turning", lambda r: r[2] > 10.0)):
+            d = [r for r in self.det_errs if sel(r)]
+            if not d:
+                continue
+            mag = sorted(math.hypot(f, r) for f, r, _ in d)
+            out += (f" | {name} n {len(d)} err mean {sum(mag)/len(mag):.2f} p95 {mag[int(0.95*(len(mag)-1))]:.2f}"
+                    f" fwd bias {sum(f for f, _, _ in d)/len(d):+.2f} right bias {sum(r for _, r, _ in d)/len(d):+.2f} m")
+        return out
+
     def report(self):
         with self.lock:
             if self.offset is None or self.boat_gt is None:
@@ -406,7 +503,8 @@ class SimVisionEval(Node):
                   f" max {run[-1]:.2f} m" if run else "")
                + f", false ids {len(self.false_uuids)}, max dup {self.max_dup}"
                + f", never mapped {sorted(self.seen - self.ever_mapped) or 'none'}"
-               + f" | pose drift {drift:.2f} m")
+               + f" | pose drift {drift:.2f} m"
+               + self.det_summary())
         self.get_logger().info(txt)
         self.stats_pub.publish(String(data=txt))
 

@@ -2,6 +2,8 @@
 # LiDAR mount, a loaded Jetson. The missions must still work here.
 sim_sensor_degrader:
   ros__parameters:
+    distortion: [0.114198, -0.17903, -0.002494, -0.005067, 0.0]   # k1 k2 p1 p2 k3 (C920 calibration, fusion.yaml)
+    lidar_sweep_s: 0.1   # VLP-16 at 600 rpm; 0 = instant scan
     camera_latency_ms: 130.0
     camera_latency_jitter_ms: 40.0
     frame_drop_prob: 0.10
@@ -20,6 +22,7 @@ sim_sensor_degrader:
 
 sim_bbox_detector:
   ros__parameters:
+    distortion: [0.114198, -0.17903, -0.002494, -0.005067, 0.0]
     min_box_px: 6.0
     detect_h50_px: 22.0
     detect_slope_px: 5.0
@@ -33,3 +36,9 @@ sim_bbox_detector:
     # camera latency (130) + inference (70)
     latency_ms: 200.0
     latency_jitter_ms: 45.0
+
+lidar_bbox_range:
+  ros__parameters:
+    # detector latency_ms + Gazebo box transport (sim time, measure with
+    # tools/sim_timing_probe.py)
+    detection_latency_s: 0.22
