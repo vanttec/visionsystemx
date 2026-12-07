@@ -2,8 +2,11 @@
 #   camera: Logitech C920 over USB (MJPEG), ~90 ms glass-to-topic latency,
 #           auto exposure, short exposure in daylight
 #   lidar:  VLP16, calibration error of the order of the measured 1.5 px
-#   detector: YOLO on the Jetson, ~40 ms after the camera delay, misses targets under ~12 px tall
-# Tune these numbers with what you measure on the boat.
+#   detector: YOLO on the Jetson, ~40 ms after the camera delay, misses targets under ~18 px tall
+# Measured (bag 2026-11-13, tools/bag_extract.py): SARASOTA YOLO gave no box under
+# 15 px tall (170 boxes, 5th percentile 29 px) -> detect_h50_px 18.
+# Not measured yet (that bag lost data): camera latency, frame drops, miss rate.
+# See SIM_VISION.md "Measure the profile on the boat".
 sim_sensor_degrader:
   ros__parameters:
     camera_latency_ms: 90.0
@@ -25,7 +28,7 @@ sim_sensor_degrader:
 sim_bbox_detector:
   ros__parameters:
     min_box_px: 4.0
-    detect_h50_px: 12.0
+    detect_h50_px: 18.0        # was 12: the real model never boxed under 15 px
     detect_slope_px: 3.0
     p_detect_max: 0.97
     edge_detect_factor: 0.6

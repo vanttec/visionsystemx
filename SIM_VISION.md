@@ -97,7 +97,7 @@ In RViz (fixed frame `map`, the Gazebo world frame):
 - Blue wedge: the camera field of view.
 - Image panel: the camera with the LiDAR points and the boxes with their range (`/bebblebrox/debug/frustum`).
 
-In the Gazebo window, `sim_vision_eval.py` draws the same detections, the map with its error text, and the error lines. The simulated camera does not see these markers. If Gazebo runs without its window, only RViz shows them.
+In the Gazebo window, `sim_vision_eval.py` draws the same detections (small spheres), the map (large spheres) and the error lines. The error text shows only in RViz, because Gazebo does not render the text markers. The simulated camera does not see these markers. If Gazebo runs without its window, only RViz shows them. The first markers show about 10 s after the stack starts, because the first request between the containers is slow.
 
 `sim_vision_eval.py` writes a summary every 5 s to the log and to `/sim_vision/stats`:
 
@@ -135,11 +135,63 @@ The INS noise is random in each run, so runs with INS noise vary by about 0.2 m.
 - The INS position drift (0.5 to 1.2 m in a lap) makes the register add a second copy of a buoy when the drift passes `min_obstacle_separation` (1 m).
 - At more than about 20 m, the 16 LiDAR rings often put fewer than `min_hits` points on a 1 m marker. These buoys show "no LiDAR" in the debug image and do not enter the map.
 
+## Check on a real bag (7 December 2026)
+
+`tools/bag_compensation_check.py` runs the scan motion compensation on a real bag. It needs no ground truth. It has two tests:
+
+- Scan pairs: it aligns each LiDAR scan to the next one while the boat turns, with the pose and without it.
+- Buoys: it ranges each recorded YOLO box with and without compensation, places it in the world, and measures how much the detections of one buoy spread.
+
+Run it in `vanttec-dev` with the workspace sourced:
+
+```
+python3 tools/bag_compensation_check.py /vanttec/usv/rosbags/sistema_completo/rosbag2_2026_11_13-21_35_31
+```
+
+Results on the bag of 13 November 2026:
+
+- Scan pairs: compensation aligned the scans better in 79 of 94 pairs and worse in 2. The median error went from 0.14 m to 0.10 m (0.10 m is the grid size of the test). With the yaw sign flipped, the error is 0.28 m. The math and the axes are right on the real boat.
+- Buoys: the test is not conclusive. The boat moved at 0.06 m/s while it saw buoys, and only 41 boxes were usable. The spread was 0.27 m without and 0.28 m with compensation.
+- In the one fast turn (20 deg/s, at 447 s), compensation lost the range of 3 boxes that the old merge ranged, one of them 5 m off. See the known limits.
+
+That bag has two problems for any timing work:
+
+- The recorder fell behind (raw images) and lost 218 s of the 316 s of SBG data. Topics arrive up to 10 s late. Use the header stamps, never the bag receive times.
+- `/usv/state/pose` (Pose2D) has no header stamp. The tools rebuild it from `/sbg/ekf_nav` and `/sbg/ekf_euler`: pose theta is the SBG NED yaw, and x, y are north and east plus a fixed offset.
+
+## Measure the profile on the boat
+
+`tools/bag_extract.py` writes the INS, camera, LiDAR and YOLO timing fields of a bag to a `.npz` file. These values come from the bag of 13 November 2026:
+
+| Value | Measured | Used in the simulator |
+|---|---|---|
+| SBG position accuracy (1 sigma, EKF estimate) | 0.42 m north and east | 0.53 m (`variance_x` 0.28, team value) |
+| SBG yaw accuracy (1 sigma, EKF estimate, no dual-antenna heading) | 0.44 deg | 0.44 deg (`heading_noise_std_deg`) |
+| Smallest YOLO box (170 boxes, SARASOTA) | 15 px tall, 5th percentile 29 px | `detect_h50_px` 18 in `real` |
+| Position error drift time (`gps_noise_tau`) | not measured, the bag lost data | 60 s |
+| Camera latency, frame drops, YOLO miss rate | not measured, the bag lost data | 90 ms, 2 %, curve |
+
+To measure the rest, record a new bag on the boat:
+
+1. Tie the boat at the dock with the INS on and a GNSS fix.
+2. Record without raw images, so the recorder does not fall behind:
+
+   ```
+   ros2 bag record -o calib_profile /sbg/ekf_nav /sbg/ekf_euler /sbg/ekf_quat /sbg/gps_pos /imu/data /usv/state/pose /velodyne_points /bebblebrox/video/compressed /bebblebrox/video/camera_info /yolo/detections /bebblebrox/objects/yolo
+   ```
+
+3. Keep the boat still for 10 minutes. This gives `gps_noise_tau` and `heading_noise_tau`.
+4. Drive past a line of buoys at 1 m/s, then turn in place near them. This gives the buoy test of `bag_compensation_check.py`.
+5. Make sure that the bag lost no data. Run `bag_extract.py` and check that `/sbg/ekf_nav` has no stamp gaps over 0.1 s.
+
+The camera latency needs a separate test. Point the camera at a screen that shows the Jetson clock, and compare the clock in the image with the image stamp.
+
 ## Known limits
 
 - Buoys nested inside another model (the challenge models of `rb25.sdf`) have no ground truth. Give each buoy its own `<include>` with a name, as in `vision_course.sdf`.
 - About 0.17 m of forward bias remains while moving. A likely cause is that the node times each scan by its arrival, not by its capture, so the scan is older than the pose used to move it.
 - The LiDAR scan is instant in Gazebo. A real VLP-16 sweep takes 100 ms, so a fast turn bends the real cloud.
+- In a fast turn the box and the LiDAR disagree. A YOLO box shows the scene at image capture, but `lidar_bbox_range` aligns the scans to the pose when the box arrives. At 20 deg/s and about 0.2 s of camera plus YOLO delay, the boat turns 4 deg in between, and the LiDAR points miss the box. The fix is to align to the image capture time. That needs the image stamp in `/yolo/detections` (today the YOLO node stamps its output time) and a measured camera latency.
 - No lens distortion: the sim camera publishes zero distortion, and the boxes come from an ideal pinhole.
 - In `synthetic` mode the detector errors do not depend on the actual degraded frame. The profile ties the two together on average.
 - The numbers in `sim_realism_real.yaml` and the INS noise are estimates. Measure them on the boat and update them.
