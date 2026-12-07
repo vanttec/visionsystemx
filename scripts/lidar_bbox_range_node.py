@@ -36,8 +36,8 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSPresetProfiles, QoSProfile, QoSHistoryPolicy
 
+from geometry_msgs.msg import Pose2D
 from sensor_msgs.msg import Image, PointCloud2, CameraInfo
-from cv_bridge import CvBridge
 
 from usv_interfaces.msg import ZbboxArray, ObjectList, Object
 
@@ -63,7 +63,7 @@ def map_yolo_label(label: int):
 
 
 def map_shapes_label(label: int):
-    # Empirically identified from rb26 bags (shape_samples/ crops):
+    # Empirically identified from rb26 bags (rosbags/sistema_completo/shape_samples/ crops):
     #   0 = black buoy, 2 = red buoy, 3 = red marker (post, majority 5/8),
     #   4 = green marker (post), 5 = yellow buoy, 17 = red triangle.
     # The legacy beeblebrox table (blue circle/duck/...) contradicts these
@@ -115,6 +115,27 @@ def pointcloud2_to_xyz(cloud_msg: PointCloud2) -> np.ndarray:
     return xyz[valid].astype(np.float32)
 
 
+def compensate_scan(xyz, pose_scan, pose_ref):
+    """Move a LiDAR scan taken at pose_scan into the LiDAR frame at pose_ref.
+
+    Poses are (x north, y east, theta NED yaw) like /usv/state/pose. Points are
+    (x forward, y left, z up). A static buoy then has the same coordinates in
+    every buffered scan, so merging scans while the boat moves does not stretch
+    the range. shortcut: assumes the LiDAR axes match the boat and ignores the
+    LiDAR-to-INS lever arm (a few cm in a turn); add it if turns show a bias.
+    """
+    xs, ys, ts = pose_scan
+    xr, yr, tr = pose_ref
+    fwd, right = xyz[:, 0], -xyz[:, 1]
+    # scan frame -> world, same transform as global_obstacle_register local_to_global
+    dx = xs - xr + fwd * np.cos(ts) - right * np.sin(ts)
+    dy = ys - yr + fwd * np.sin(ts) + right * np.cos(ts)
+    out = xyz.copy()
+    out[:, 0] = dx * np.cos(tr) + dy * np.sin(tr)
+    out[:, 1] = -(-dx * np.sin(tr) + dy * np.cos(tr))
+    return out
+
+
 class LidarBboxRangeNode(Node):
     def __init__(self):
         super().__init__("lidar_bbox_range_node")
@@ -125,6 +146,7 @@ class LidarBboxRangeNode(Node):
         cam_cfg = cfg.get("camera", {})
         topics = cfg.get("topics", {})
         bbox_cfg = cfg.get("bbox", {})
+        boat_cfg = cfg.get("boat", {})
         self.T_lidar_to_cam = np.array(cfg["extrinsic_matrix"], dtype=np.float64)
 
         self.lidar_topic = self.declare_parameter(
@@ -166,6 +188,14 @@ class LidarBboxRangeNode(Node):
         self.use_camera_info = bool(self.declare_parameter(
             "use_camera_info", bool(cam_cfg.get("use_camera_info", True))).value)
         self.enable_debug = bool(self.declare_parameter("enable_debug", True).value)
+        # Output is relative to the boat reference point (the INS), not to the camera:
+        # camera position on the boat [x forward, y right] in m, and the distance from
+        # the LiDAR hit (front face) to the buoy center. Both 0 = old behavior.
+        cam_pos = self.declare_parameter(
+            "camera_position", [float(v) for v in boat_cfg.get("camera_position", [0.0, 0.0])]).value
+        self.cam_x, self.cam_y = float(cam_pos[0]), float(cam_pos[1])
+        self.surface_to_center = float(self.declare_parameter(
+            "surface_to_center_m", float(boat_cfg.get("surface_to_center_m", 0.0))).value)
 
         k = np.array(cam_cfg.get("camera_matrix",
                                  [700.0, 0.0, 640.0, 0.0, 700.0, 360.0, 0.0, 0.0, 1.0]),
@@ -178,11 +208,15 @@ class LidarBboxRangeNode(Node):
         self.img_h = int(cam_cfg.get("image_height", 720))
         self.got_camera_info = False
 
-        self.cloud_buf: deque = deque(maxlen=max(1, self.accum_scans))
+        self.cloud_buf: deque = deque(maxlen=max(1, self.accum_scans))  # (xyz, pose or None)
+        # Boat pose to merge scans without stretching ranges while moving. Without
+        # a fresh pose the scans are merged as they are (old behavior).
+        self.pose_topic = self.declare_parameter("pose_topic", "/usv/state/pose").value
+        self.pose = None
+        self.pose_time = None
         self.cloud_time = None
         self._logged_first_cloud = False
         self.latest_image = None
-        self.bridge = CvBridge()
 
         qos = QoSPresetProfiles.SYSTEM_DEFAULT.value
         # NOTE: lidar/image use explicit KeepLast(10): SYSTEM_DEFAULT did not
@@ -190,6 +224,7 @@ class LidarBboxRangeNode(Node):
         sensor_qos = QoSProfile(depth=10, history=QoSHistoryPolicy.KEEP_LAST)
         self.create_subscription(PointCloud2, self.lidar_topic,
                                  self._on_cloud, sensor_qos)
+        self.create_subscription(Pose2D, self.pose_topic, self._on_pose, 10)
         self.create_subscription(CameraInfo, self.camera_info_topic,
                                  self._on_camera_info, sensor_qos)
         if self.enable_debug:
@@ -219,14 +254,20 @@ class LidarBboxRangeNode(Node):
         # stamps would report ages of decades and discard every cloud.
         # Arrival-based freshness is valid for Velodyne drivers too
         # (driver stamps with system time at capture).
-        t = self.get_clock().now().to_msg()
-        self.cloud_buf.append(xyz)
+        now = self.get_clock().now()
+        t = now.to_msg()
+        fresh = self.pose_time is not None and (now - self.pose_time).nanoseconds < 0.2e9
+        self.cloud_buf.append((xyz, self.pose if fresh else None))
         self.cloud_time = t
         if not self._logged_first_cloud:
             self._logged_first_cloud = True
             self.get_logger().info(
                 f"first lidar cloud cached: {xyz.shape[0]} pts "
                 f"(buffered scans: {len(self.cloud_buf)})")
+
+    def _on_pose(self, msg: Pose2D):
+        self.pose = (msg.x, msg.y, msg.theta)
+        self.pose_time = self.get_clock().now()
 
     def _on_camera_info(self, msg: CameraInfo):
         if self.use_camera_info:
@@ -236,17 +277,27 @@ class LidarBboxRangeNode(Node):
             self.got_camera_info = True
 
     def _on_image(self, msg: Image):
-        try:
-            self.latest_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-        except Exception:
-            pass
+        # plain NumPy instead of cv_bridge: Humble cv_bridge segfaults with NumPy 2
+        if msg.encoding not in ("rgb8", "bgr8"):
+            return
+        img = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step // 3, 3)[:, :msg.width]
+        self.latest_image = img[..., ::-1].copy() if msg.encoding == "rgb8" else img.copy()
 
     # --- core ---
     def _project_cached(self):
         """Transform + project buffered clouds. Returns (uv (M,2), z_cam (M,))."""
         if not self.cloud_buf:
             return None, None
-        xyz_lidar = np.concatenate(list(self.cloud_buf), axis=0).astype(np.float64)
+        # Align to the pose now: global_obstacle_register places this detection
+        # with the current pose, and the boat moved since the newest scan.
+        now = self.get_clock().now()
+        fresh = self.pose_time is not None and (now - self.pose_time).nanoseconds < 0.2e9
+        ref = self.pose if fresh and self.cloud_buf[-1][1] is not None else None
+        if ref is None:  # no fresh pose (e.g. a bag without it): merge as before
+            scans = [xyz for xyz, _ in self.cloud_buf]
+        else:
+            scans = [compensate_scan(xyz, pose, ref) for xyz, pose in self.cloud_buf if pose is not None]
+        xyz_lidar = np.concatenate(scans, axis=0).astype(np.float64)
         n = xyz_lidar.shape[0]
         homo = np.hstack([xyz_lidar, np.ones((n, 1))])
         xyz_cam = (homo @ self.T_lidar_to_cam.T)[:, :3]
@@ -333,7 +384,7 @@ class LidarBboxRangeNode(Node):
             obj.v_x, obj.v_y = 0.0, 0.0
             z_med, nhits = self._range_for_bbox(
                 uv, z_cam, box.x0, box.y0, box.x1, box.y1)
-            dbg_hits.append(nhits)
+            dbg_hits.append((nhits, z_med, otype))
             self.get_logger().debug(
                 f"[{kind}] box {box.x0},{box.y0},{box.x1},{box.y1} "
                 f"uuid={box.uuid} hits={nhits} nproj={len(z_cam)}")
@@ -343,8 +394,9 @@ class LidarBboxRangeNode(Node):
                 obj.color = -1
             else:
                 u_c = (box.x0 + box.x1) / 2.0
-                obj.x = float(z_med)            # forward
-                obj.y = float((u_c - cx) * z_med / fx)  # right
+                z_c = z_med + self.surface_to_center   # front face -> center, along the ray
+                obj.x = float(z_c + self.cam_x)                        # forward
+                obj.y = float((u_c - cx) * z_c / fx + self.cam_y)      # right
                 if not (np.isfinite(obj.x) and np.isfinite(obj.y)):
                     obj.x, obj.y = 0.0, 0.0
                     obj.type = "ignore"
@@ -353,7 +405,7 @@ class LidarBboxRangeNode(Node):
 
         self._publish_padded(pub, dets)
         if self.enable_debug:
-            self._publish_debug(msg, dbg_hits)
+            self._publish_debug(msg, dbg_hits, uv, z_cam)
 
     def _publish_padded(self, pub, dets: ObjectList):
         while len(dets.obj_list) < self.pad_to:
@@ -365,19 +417,36 @@ class LidarBboxRangeNode(Node):
             dets.obj_list.append(pad)
         pub.publish(dets)
 
-    def _publish_debug(self, msg: ZbboxArray, hits):
-        if self.latest_image is None:
+    def _publish_debug(self, msg: ZbboxArray, hits, uv, z_cam):
+        # nobody watching (e.g. the Jetson in a run): skip all the drawing
+        if self.latest_image is None or self.debug_pub.get_subscription_count() == 0:
             return
         img = self.latest_image.copy()
-        for box, nh in zip(msg.boxes, hits):
-            color = (0, 255, 0) if nh >= self.min_hits else (0, 0, 255)
+        h, w = img.shape[:2]
+        # LiDAR points on the image, colored by distance (near red, far blue)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+        z = np.clip(z_cam[ok] / 30.0, 0.0, 1.0)
+        colors = cv2.applyColorMap((255 * (1.0 - z)).astype(np.uint8).reshape(-1, 1),
+                                   cv2.COLORMAP_JET).reshape(-1, 3)
+        u, v = uv[ok, 0].astype(int), uv[ok, 1].astype(int)
+        for dy in (-1, 0, 1):  # 3x3 px dots, vectorized: no per-point Python loop
+            for dx in (-1, 0, 1):
+                img[np.clip(v + dy, 0, h - 1), np.clip(u + dx, 0, w - 1)] = colors
+        for box, (nh, z_med, otype) in zip(msg.boxes, hits):
+            color = (0, 255, 0) if z_med is not None else (0, 0, 255)
+            text = f"{otype} {z_med:.1f} m" if z_med is not None else f"{otype} no LiDAR"
             cv2.rectangle(img, (box.x0, box.y0), (box.x1, box.y1), color, 2)
-            cv2.putText(img, f"{nh}", (box.x0, max(0, box.y0 - 5)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-        try:
-            self.debug_pub.publish(self.bridge.cv2_to_imgmsg(img, encoding="bgr8"))
-        except Exception as e:
-            self.get_logger().debug(f"debug publish failed: {e}")
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+            y = max(th + 6, box.y0)
+            cv2.rectangle(img, (box.x0, y - th - 6), (box.x0 + tw + 6, y), color, -1)
+            cv2.putText(img, text, (box.x0 + 3, y - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+        out = Image()
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.height, out.width = h, w
+        out.encoding, out.step = "bgr8", w * 3
+        out.data = img.tobytes()
+        self.debug_pub.publish(out)
 
 
 def main(args=None):

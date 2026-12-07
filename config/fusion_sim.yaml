@@ -1,11 +1,12 @@
 # SIM profile for lidar_bbox_range_node (Gazebo vtec_s4, NOT for the real boat).
-# Geometry derived exactly from image_files/sim_ws/.../vtec_s4/model.sdf:
-#   gpu_lidar pose (base_link): 0.2 0.0 0.55, identity rotation
+# Geometry from vanttec_usv_gz .../models/vtec_s4/model.sdf, which copies the
+# real C920 + VLP16 mount:
 #   camera    pose (base_link): 0.55 0.0 0.25, identity rotation
-#   camera 1920x1080, horizontal_fov 1.047 rad -> fx = fy = 960/tan(0.5235)
-# Node cam frame is Z-forward (OpenCV); Gazebo frames are X-forward, so the
-# axis swap is baked into extrinsic_matrix (assumes Gazebo Y+ = left;
-# the A/B validation test confirms the sign empirically).
+#   gpu_lidar pose (base_link): 0.45 0.0 0.36, identity rotation
+#   camera 1280x720, horizontal_fov 1.2036 rad -> fx = fy = 640/tan(0.6018) = 931.9
+# Node cam frame is Z-forward (OpenCV); Gazebo frames are X-forward, Y-left, so
+# the axis swap is baked into extrinsic_matrix. sim_sensor_degrader.py can add a
+# small mount misalignment to the cloud, like a real calibration error.
 
 lidar:
   lidar_topic: /velodyne_points
@@ -21,12 +22,12 @@ camera:
   camera_info_topic: /bebblebrox/video/camera_info
   debug_topic: /bebblebrox/debug/frustum
   use_camera_info: true
-  camera_matrix: [1662.77, 0.0, 960.0,
-                  0.0, 1662.77, 540.0,
+  camera_matrix: [931.88, 0.0, 640.0,
+                  0.0, 931.88, 360.0,
                   0.0, 0.0, 1.0]
   dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
-  image_width: 1920
-  image_height: 1080
+  image_width: 1280
+  image_height: 720
 
 topics:
   yolo_sub_topic: /yolo/detections
@@ -42,8 +43,15 @@ bbox:
 sync:
   slop: 0.10
 
+# Objects are reported from the boat reference point (base_link, where the
+# INS pose is), not from the camera. Measured in sim: without these the map
+# is 0.65 m short along the heading.
+boat:
+  camera_position: [0.55, 0.0]   # camera on base_link, x forward, y right [m]
+  surface_to_center_m: 0.15      # buoy radius: LiDAR hits the front face
+
 # lidar -> node-cam (Z-forward): swap [[0,-1,0],[0,0,-1],[1,0,0]] composed
-# with translation t = lidar_pos - cam_pos = (-0.35, 0, 0.30).
+# with translation t = lidar_pos - cam_pos = (-0.10, 0, 0.11).
 extrinsic_matrix:
 - - 0.0
   - -1.0
@@ -52,11 +60,11 @@ extrinsic_matrix:
 - - 0.0
   - 0.0
   - -1.0
-  - -0.30
+  - -0.11
 - - 1.0
   - 0.0
   - 0.0
-  - -0.35
+  - -0.10
 - - 0.0
   - 0.0
   - 0.0

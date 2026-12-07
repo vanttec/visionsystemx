@@ -43,6 +43,14 @@ bbox:
 sync:
   slop: 0.10              # [s] informational; node uses latest-cloud cache, not exact sync
 
+# Objects are reported from the boat reference point (the SBG), not from the
+# camera. TODO: measure the camera position from the SBG on the boat. With
+# [0, 0] every buoy lands short by that distance along the heading (seen in
+# the simulator: 0.55 m camera offset + 0.15 m buoy radius = 0.65 m).
+boat:
+  camera_position: [0.0, 0.0]    # camera from the SBG, x forward, y right [m]
+  surface_to_center_m: 0.0       # ~0.15 for 0.3 m buoys: LiDAR hits the front face
+
 # T_lidar_to_cam from collect_calib_pairs.py + calibrate_lidar_camera.py
 # (17 board pairs, 15 inliers, 1.5 px mean reprojection). LiDAR sits
 # ~11 cm above and ~10 cm behind the camera, matching the tape measure.
