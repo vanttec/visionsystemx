@@ -1,0 +1,85 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Help Height: 0
+    Property Tree Widget:
+      Expanded: ~
+      Splitter Ratio: 0.5
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid (Gazebo world, 1 m)
+      Enabled: true
+      Reference Frame: map
+      Plane Cell Count: 80
+      Cell Size: 1
+      Color: 90; 90; 90
+      Alpha: 0.4
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Truth vs vision (sim_vision_eval)
+      Enabled: true
+      Topic:
+        Value: /sim_vision/markers
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Obstacle register
+      Enabled: true
+      Topic:
+        Value: /marker_array
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/PointCloud2
+      Name: LiDAR (/velodyne_points)
+      Enabled: true
+      Topic:
+        Value: /velodyne_points
+        Depth: 5
+        Durability Policy: Volatile
+        Reliability Policy: Best Effort
+      Size (m): 0.05
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: AxisColor
+      Axis: Z
+      Decay Time: 0
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: false
+    - Class: rviz_default_plugins/Image
+      Name: Camera + LiDAR + boxes (/bebblebrox/debug/frustum)
+      Enabled: true
+      Topic:
+        Value: /bebblebrox/debug/frustum
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+  Enabled: true
+  Global Options:
+    Background Color: 30; 32; 36
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/Measure
+      Line color: 128; 128; 0
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
+      Target Frame: base_link
+      Scale: 18
+      X: 0
+      Y: 0
+      Angle: 0
+Window Geometry:
+  Height: 1000
+  Width: 1600
+  Displays:
+    collapsed: false

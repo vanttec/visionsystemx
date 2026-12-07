@@ -1,0 +1,40 @@
+# Sim vision profile "real": a normal competition day with the real hardware.
+#   camera: Logitech C920 over USB (MJPEG), ~90 ms glass-to-topic latency,
+#           auto exposure, short exposure in daylight
+#   lidar:  VLP16, calibration error of the order of the measured 1.5 px
+#   detector: YOLO on the Jetson, ~40 ms after the camera delay, misses targets under ~12 px tall
+# Tune these numbers with what you measure on the boat.
+sim_sensor_degrader:
+  ros__parameters:
+    camera_latency_ms: 90.0
+    camera_latency_jitter_ms: 15.0
+    frame_drop_prob: 0.02
+    exposure_time_s: 0.008
+    exposure_gain_std: 0.10
+    exposure_gain_tau_s: 4.0
+    glare_max: 0.10
+    sun_sparkles_per_frame: 15
+    lens_drops: 0
+    jpeg_quality: 80
+    lidar_dropout_base: 0.02
+    lidar_dropout_falloff_m: 80.0
+    lidar_clutter_prob: 0.05
+    lidar_clutter_points: 10
+    lidar_mount_error_deg: [0.2, 0.2, 0.0]   # yaw, pitch, roll
+
+sim_bbox_detector:
+  ros__parameters:
+    min_box_px: 4.0
+    detect_h50_px: 12.0
+    detect_slope_px: 3.0
+    p_detect_max: 0.97
+    edge_detect_factor: 0.6
+    jitter_frac: 0.05
+    jitter_px: 1.0
+    false_positives_per_frame: 0.05
+    false_positive_classes: [5, 3, 7, 0]
+    # from:to:probability, SARASOTA classes (0 black, 1 blue, 3 green, 4 port, 5 red, 6 starboard, 7 yellow)
+    confusion: ["0:1:0.05", "1:0:0.05", "5:4:0.02", "3:6:0.02"]
+    # camera latency (90) + inference (40): YOLO sees the frame after the USB delay
+    latency_ms: 130.0
+    latency_jitter_ms: 18.0

@@ -1,0 +1,32 @@
+# Sim vision profile "ideal": no added problems. Use it to check that the
+# pipeline itself places buoys right before you add realism.
+sim_sensor_degrader:
+  ros__parameters:
+    camera_latency_ms: 0.0
+    camera_latency_jitter_ms: 0.0
+    frame_drop_prob: 0.0
+    exposure_time_s: 0.0
+    exposure_gain_std: 0.0
+    glare_max: 0.0
+    sun_sparkles_per_frame: 0
+    lens_drops: 0
+    jpeg_quality: 0
+    lidar_dropout_base: 0.0
+    lidar_dropout_falloff_m: 0.0
+    lidar_clutter_prob: 0.0
+    lidar_clutter_points: 0
+    lidar_mount_error_deg: [0.0, 0.0, 0.0]
+
+sim_bbox_detector:
+  ros__parameters:
+    min_box_px: 3.0
+    detect_h50_px: 5.0
+    detect_slope_px: 0.5
+    p_detect_max: 1.0
+    edge_detect_factor: 1.0
+    jitter_frac: 0.0
+    jitter_px: 0.0
+    false_positives_per_frame: 0.0
+    confusion: ["none"]
+    latency_ms: 0.0
+    latency_jitter_ms: 0.0
