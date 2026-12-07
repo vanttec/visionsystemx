@@ -51,4 +51,6 @@ h.add(0.1, 1.0, 0.0, math.radians(-179.0))
 x, y, th = h.at(0.05)
 assert abs(x - 0.5) < 1e-9 and abs(math.remainder(th - math.pi, 2 * math.pi)) < 1e-9
 assert h.at(-0.01) is None and h.at(0.2) is None and h.at(0.14) is not None
+# clamp: a time outside the window uses the nearest end, never None
+assert abs(h.at(5.0, clamp=True)[0] - 1.0) < 1e-9 and abs(h.at(-5.0, clamp=True)[0]) < 1e-9
 print("compensate_scan: all checks passed")

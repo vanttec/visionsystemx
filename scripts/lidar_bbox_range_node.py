@@ -151,9 +151,11 @@ class PoseHistory:
     def latest(self):
         return self.buf[-1] if self.buf else None
 
-    def at(self, t):
+    def at(self, t, clamp=False):
         """Pose (x, y, theta) at time t (scalar or array), or None when t is
-        before the window or newer than the last sample + max_extrapolate_s."""
+        before the window or newer than the last sample + max_extrapolate_s.
+        clamp=True never returns None for a time outside the window: it uses
+        the nearest end of the window instead."""
         if len(self.buf) < 2:
             return None
         if self._arr is None:
@@ -162,7 +164,9 @@ class PoseHistory:
             self._arr = a
         a = self._arr
         tt = np.asarray(t, dtype=np.float64)
-        if tt.min() < a[0, 0] or tt.max() > a[-1, 0] + self.max_ext:
+        if clamp:
+            tt = np.clip(tt, a[0, 0], a[-1, 0])
+        elif tt.min() < a[0, 0] or tt.max() > a[-1, 0] + self.max_ext:
             return None
         return tuple(np.interp(tt, a[:, 0], a[:, k]) for k in (1, 2, 3))
 
@@ -363,8 +367,12 @@ class LidarBboxRangeNode(Node):
                 scans.append(xyz)
                 continue
             t = t_end if t_rel is None else t_end + t_rel.astype(np.float64)
-            pose = self.poses.at(t)
-            if pose is not None:   # a scan older than the pose history is dropped
+            # Clamp, never drop: if the LiDAR clock is off from this computer,
+            # the scan is still used (less compensated) instead of lost.
+            pose = self.poses.at(t, clamp=True)
+            if pose is None:
+                scans.append(xyz)
+            else:
                 scans.append(compensate_scan(xyz.astype(np.float64), pose, ref))
         if not scans:
             return None, None
