@@ -93,6 +93,9 @@ def main(bag, cfg_path):
     n_acc, timeout = int(lid["accumulation_scans"]), float(lid["cloud_timeout"])
     erosion, mad_scale, min_hits = float(bb["erosion_ratio"]), float(bb["mad_scale"]), int(lid["min_hits"])
     fx, cx = K[0, 0], K[0, 2]
+    # LATENCY=<s> overrides timing.detection_latency_s, to sweep it on a bag.
+    det_latency = float(os.environ.get("LATENCY", cfg.get("timing", {}).get("detection_latency_s", 0.0)))
+    print(f"detection latency {det_latency:.3f} s")
 
     clouds, dets, poses = read_bag(bag)
     ct = np.array([c[0] for c in clouds])
@@ -119,7 +122,8 @@ def main(bag, cfg_path):
         idx = [i for i in range(max(0, k - n_acc), k)]
         if not idx or td - ct[idx[-1]] > timeout:
             continue
-        ref = pose_at(poses, td)
+        # The box shows the image capture, det_latency before its stamp (same as the node).
+        ref = pose_at(poses, td - det_latency)
         if ref is None:
             continue
         scan_poses = [pose_at(poses, ct[i]) for i in idx]
