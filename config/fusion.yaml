@@ -48,15 +48,17 @@ sync:
 # [0, 0] every buoy lands short by that distance along the heading (seen in
 # the simulator: 0.55 m camera offset + 0.15 m buoy radius = 0.65 m).
 boat:
-  camera_position: [0.0, 0.0]    # camera from the SBG, x forward, y right [m]
+  camera_position: [0.74, 0.0]   # camera from the SBG, x forward, y right [m]. Tape, 2026-12-08 (lens 0.115 m above the SBG)
   surface_to_center_m: 0.0       # ~0.15 for 0.3 m buoys: LiDAR hits the front face
 
 # Timing for motion compensation (lidar_bbox_range). The scan capture time is
 # the VLP-16 stamp (same computer); each point uses its "time" field (deskew).
-# detection_latency_s: image capture -> boxes at lidar_bbox_range (C920 USB +
-# YOLO). TODO: measure it (SIM_VISION.md). 0 = align to box arrival (old).
+# detection_latency_s: image capture -> boxes at lidar_bbox_range. Measured
+# 2026-12-08 with tools/latency_clock_test.py: camera to ROS 0.06-0.10 s at
+# 30 fps, YOLO 0.04 s. In dim light the C920 drops to ~20 fps and the camera
+# delay grows to 0.2-0.4 s (auto-exposure), so this value fits daylight only.
 timing:
-  detection_latency_s: 0.0
+  detection_latency_s: 0.11
   lidar_latency_s: 0.0    # only used when the cloud stamp is on another clock (bag)
   deskew: true
 
