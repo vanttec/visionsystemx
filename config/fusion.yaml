@@ -53,12 +53,15 @@ boat:
 
 # Timing for motion compensation (lidar_bbox_range). The scan capture time is
 # the VLP-16 stamp (same computer); each point uses its "time" field (deskew).
-# detection_latency_s: image capture -> boxes at lidar_bbox_range. Measured
-# 2026-12-08 with tools/latency_clock_test.py: camera to ROS 0.06-0.10 s at
-# 30 fps, YOLO 0.04 s. In dim light the C920 drops to ~20 fps and the camera
-# delay grows to 0.2-0.4 s (auto-exposure), so this value fits daylight only.
+# detection_latency_s: image capture -> boxes at lidar_bbox_range. Bench test
+# 2026-12-08 (tools/latency_clock_test.py): camera to ROS 0.06-0.10 s at 30 fps,
+# YOLO 0.04 s, so 0.11 s. On the boat (buoys_turn bag, 2026-12-08, daylight,
+# 26 fps) the buoy spread in turns is lowest at 0.25-0.30 s and grows fast
+# outside that range (tools/bag_compensation_check.py with LATENCY=<s>). The
+# extra delay is between the camera and YOLO (YOLO itself is 0.035 s) or in
+# the LiDAR stamp: that bag cannot tell which. The boat value is used.
 timing:
-  detection_latency_s: 0.11
+  detection_latency_s: 0.3
   lidar_latency_s: 0.0    # only used when the cloud stamp is on another clock (bag)
   deskew: true
 
