@@ -4,7 +4,7 @@
     python3 still_dock_stats.py still.npz
 
 Prints the position and yaw spread and their correlation time (the time the
-autocorrelation needs to fall to 1/e), for gps_noise_tau and heading_noise_tau
+autocorrelation needs to fall to 1/e), for drift_tau and heading_noise_tau
 of quat_conversion_node. The boat at a dock still moves a little, so the
 spread is an upper bound of the INS error.
 """
