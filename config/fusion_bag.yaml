@@ -35,6 +35,15 @@ bbox:
   erosion_ratio: 0.10
   pad_to: 10
   mad_scale: 2.0
+  # Range check with the known height (lidar_bbox_range_node height_gated_range).
+  # Visible height above the water, measured on the buoys_turn bag (range x box
+  # height / fy, boxes where all methods agree): red marker 0.90 m (2307 boxes),
+  # green marker 0.77 m (516 boxes). Round buoys are not set (too few boxes, 16):
+  # they keep the median. Keys: "type" or "type/color".
+  object_height_m: {marker/0: 0.90, marker/1: 0.77}
+  height_band: [0.6, 1.6]   # accepted implied height, times object_height_m
+  cluster_gap: 1.0          # [m] gap between sorted ranges that starts a new group
+  height_reject: false      # true: no range if no group fits; false: old median
 
 sync:
   slop: 0.10
