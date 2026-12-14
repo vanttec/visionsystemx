@@ -12,7 +12,7 @@ From `/bebblebrox/video` and `/velodyne_points` on, the stack is the boat code: 
 | LiDAR | Gazebo LiDAR like the VLP-16 (16 rings, 0.2 deg steps, 100 m, 1.5 cm noise), same mount offset to the camera |
 | Sensor problems | `sim_sensor_degrader.py` |
 | Detector | `sim_bbox_detector.py` (Gazebo ground-truth boxes plus a detector error model), or the real TensorRT YOLO on the rendered image |
-| INS | `quat_conversion_node` in the Gazebo container: NED attitude like the SBG, 50 Hz, slowly drifting position and heading errors |
+| INS | `quat_conversion_node` in the Gazebo container: NED attitude like the SBG, GNSS at 25 Hz. With `ins_noise:=true`, slowly drifting position and heading errors |
 | Ranging, map, missions | Real code |
 
 ## Problems the simulation includes
@@ -38,7 +38,13 @@ It adds these LiDAR problems:
 
 `sim_bbox_detector.py` misses small targets (a logistic curve on the box height in pixels) and targets cut by the image edge. It also misses near targets sometimes, moves the box corners, confuses classes, adds false positives on the water, and adds inference latency. The degrader publishes what it did to each frame on `/sim/camera/quality`. The detector uses it: motion blur, bad exposure and glare lower the detection chance, and a target behind a water drop is mostly missed. The box edges go through the same lens model as the image.
 
-`quat_conversion_node` adds a GNSS position error and a heading bias that wander slowly (first-order Gauss-Markov), like a real INS.
+If you start Gazebo with `ins_noise:=true`, `quat_conversion_node` adds a GNSS position error and a heading bias that wander slowly (first-order Gauss-Markov), like a real INS. The toggle is off by default, so control tests on the same simulator keep the old small white noise (`variance_x` 0.0028 m²). You can switch it while Gazebo runs:
+
+```
+ros2 param set /quat_conversion_node ins_noise true
+```
+
+If you set it to `false`, the drift goes back to zero at once.
 
 The profiles in `config/sim_realism_<profile>.yaml` hold all values:
 
@@ -56,25 +62,33 @@ You need the `usv-gz` image and the `vanttec-dev` container, both on the host ne
    cd /vanttec/usv/vanttec_usv && colcon build --packages-select visionsystemx --symlink-install
    ```
 
-2. On the host, start the Gazebo container. The script mounts the models from the host and sets `GZ_PARTITION=vanttec`:
+2. On the host, start the Gazebo container from the `develop` branch of `vanttec_usv_gz`. The script mounts `image_vols/sim_ws` as `/root/sim_ws` and sets `GZ_PARTITION=vanttec`. If the host has no NVIDIA GPU, use `./start_container.sh`:
 
    ```
-   cd vanttec_usv_gz && ./start_container.sh
+   cd vanttec_usv_gz && git submodule update --init --recursive && ./nvidia_start_container.sh
    ```
 
-3. In the Gazebo container, start the vision course:
+3. In the Gazebo container, build the workspace. Do this the first time and after each change in `sim_ws`:
 
    ```
-   ros2 launch usv_description gazebo_launch.py world:=vision_course.sdf
+   cd /root/sim_ws && colcon build && source install/setup.bash
    ```
 
-4. In `vanttec-dev`, start the vision stack:
+4. In the Gazebo container, start the vision course with the vision bridge and the INS drift:
+
+   ```
+   ros2 launch usv_description gazebo_launch.py world:=vision_course.sdf bridge:=bridge_vision_config.yaml ins_noise:=true
+   ```
+
+   For a run without a window, use `headless_gazebo_launch.py` with the same arguments. Without `bridge:=bridge_vision_config.yaml`, the camera and LiDAR do not reach `/sim/*` and the vision stack gets no data.
+
+5. In `vanttec-dev`, start the vision stack:
 
    ```
    ros2 launch visionsystemx sim_vision.launch.py realism:=real
    ```
 
-5. Start your mission as on the boat. The mission reads `/obj_list` and `/obj_list_global`.
+6. Start your mission as on the boat. The mission reads `/obj_list` and `/obj_list_global`.
 
 Launch arguments of `sim_vision.launch.py`:
 
@@ -91,7 +105,7 @@ If you set `detector:=yolo`, the real model runs on the rendered image. The Gaze
 
 ## Timing
 
-Gazebo on this machine runs at 0.35 to 1.0 times real time. On the wall clock, the sensor stamps and the arrival times then disagree by a changing amount. Every sim node therefore runs on the Gazebo clock: the bridge in `vanttec_usv_gz` (`config/bridge_config.yaml`) carries `/clock`, and `sim_vision.launch.py` sets `use_sim_time` for all nodes. Your mission nodes must also run with `use_sim_time:=true`.
+Gazebo on this machine runs at 0.35 to 1.0 times real time. On the wall clock, the sensor stamps and the arrival times then disagree by a changing amount. Every sim node therefore runs on the Gazebo clock: the vision bridge in `vanttec_usv_gz` (`config/bridge_vision_config.yaml`) carries `/clock`, and `sim_vision.launch.py` sets `use_sim_time` for all nodes. Your mission nodes must also run with `use_sim_time:=true`.
 
 `tools/sim_timing_probe.py` prints, for each stream, the arrival time minus the Gazebo capture stamp. On the vision course, boxes arrive 34 ms after capture, images 22 ms, clouds 12 ms, and the pose lags Gazebo by 10 ms.
 
@@ -260,10 +274,11 @@ The 0.17 m forward bias of the earlier runs came from the wall clock: Gazebo ran
 
 | Value | Measured | Used in the simulator |
 |---|---|---|
-| SBG position accuracy (1 sigma, EKF estimate) | 0.42 m north and east | 0.53 m (`variance_x` 0.28, team value) |
+| SBG position accuracy (1 sigma, EKF estimate) | 0.42 m north and east | 0.29 m north, 0.28 m east (`drift_variance_x` 0.084, `drift_variance_y` 0.080, measured at the dock on 8 December 2026) |
 | SBG yaw accuracy (1 sigma, EKF estimate, no dual-antenna heading) | 0.44 deg | 0.44 deg (`heading_noise_std_deg`) |
 | Smallest YOLO box (170 boxes, SARASOTA) | 15 px tall, 5th percentile 29 px | `detect_h50_px` 18 in `real` |
-| Position error drift time (`gps_noise_tau`) | not measured, the bag lost data | 60 s |
+| Position error drift time (`drift_tau`) | 8.4 s north, 9.8 s east (dock, 8 December 2026) | 9 s |
+| Heading error drift time (`heading_noise_tau`) | not measured, the boat swung on its lines | 30 s |
 | Camera latency, frame drops, YOLO miss rate | not measured, the bag lost data | 90 ms, 2 %, curve |
 
 To measure the rest, record a new bag on the boat:
@@ -275,7 +290,7 @@ To measure the rest, record a new bag on the boat:
    ros2 bag record -o calib_profile /sbg/ekf_nav /sbg/ekf_euler /sbg/ekf_quat /sbg/gps_pos /imu/data /usv/state/pose /velodyne_points /bebblebrox/video/compressed /bebblebrox/video/camera_info /yolo/detections /bebblebrox/objects/yolo
    ```
 
-3. Keep the boat still for 10 minutes. This gives `gps_noise_tau` and `heading_noise_tau`.
+3. Keep the boat still for 10 minutes. This gives `drift_tau` and `heading_noise_tau`.
 4. Drive past a line of buoys at 1 m/s, then turn in place near them. This gives the buoy test of `bag_compensation_check.py`.
 5. Make sure that the bag lost no data. Run `bag_extract.py` and check that `/sbg/ekf_nav` has no stamp gaps over 0.1 s.
 
@@ -283,7 +298,7 @@ The camera latency needs a separate test. Point the camera at a screen that show
 
 ## Known limits
 
-- The numbers in `sim_realism_real.yaml` and the INS noise drift time are estimates. Measure them on the boat (see above) and update them.
+- The numbers in `sim_realism_real.yaml` and the heading drift time (`heading_noise_tau`) are estimates. Measure them on the boat (see above) and update them.
 - On the boat, `detection_latency_s` is 0.0 until you measure it. Until then the boat code aligns the LiDAR to the box arrival time, which is the old behavior. Use the screen-clock test above, then add the YOLO inference time.
 - In `synthetic` mode the detector errors follow the degraded frame through `/sim/camera/quality`, but only through a model. Only `detector:=yolo` sees the real pixels.
 - Gazebo does not render text markers. The error text shows only in RViz.
