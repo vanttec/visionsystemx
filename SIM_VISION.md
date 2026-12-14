@@ -195,6 +195,24 @@ Live laps, confirmation on, against the old register on the same detections:
 
 A new buoy appears on the map 0.24 s after its first detection on average, and 1.0 s at most (32 buoys). In the `harsh` lap the detector saw `red_round_1` once in the whole lap, so the rule did not publish it. One detection cannot be told apart from a false positive. Most of the remaining `harsh` false ids are real buoys placed more than 1.5 m off, not false positives: stricter rules did not remove them in the replay, and they lost real buoys.
 
+### Test lap fixes (14 December 2026)
+
+Two problems in the test setup affected every lap result above, for the old and the new register alike:
+
+- `blue_1` never reached the map because it sank. The `round_buoy_blue` model in `vanttec_usv_gz` had no hydrodynamics plugin, so it fell without end (z = -1433 m after 60 s). The fix copies the plugin block from the other round buoys.
+- The test autopilot dragged `gate2_green` along the whole lap (45 m). A waypoint counts as reached 2 m before it, so the boat turned before gate 2 and caught the buoy. The buoy then sat 0.6 to 0.9 m in front of the camera and blocked about a third of the image. `tools/sim_lap_autopilot.py` now has a lead-in point at (17, 1.6) and a point past the gate at (23.5, 1.6).
+
+Live laps after both fixes, same detections for both registers:
+
+| Profile | Register | Mean error | p95 error | False ids | Max duplicates | Buoys mapped |
+|---|---|---|---|---|---|---|
+| `real` | old | 0.58 m | 1.30 m | 7 | 5 | 14 of 14 |
+| `real` | Kalman + confirmation | 0.50 m | 1.18 m | 2 | 1 | 14 of 14 |
+| `harsh` | old | 0.55 m | 1.22 m | 7 | 3 | 13 of 14 |
+| `harsh` | Kalman + confirmation | 0.44 m | 0.96 m | 1 | 0 | 13 of 14 |
+
+In the `harsh` lap the detector drew no box on `blue_1`, although the buoy floats and is in view at about 18 m. The `harsh` profile lowers the detection chance of small targets under glare and blur, so this miss is expected. At the end of each lap, every obstacle of the new register is within 1.5 m of a real buoy. The old register keeps 6 (`real`) and 4 (`harsh`) entries away from all buoys.
+
 ## Check on a real bag (7 December 2026)
 
 `tools/bag_compensation_check.py` runs the scan motion compensation on a real bag. It needs no ground truth. It has two tests:
