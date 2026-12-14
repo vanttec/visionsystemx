@@ -171,6 +171,54 @@ class PoseHistory:
         return tuple(np.interp(tt, a[:, 0], a[:, k]) for k in (1, 2, 3))
 
 
+def median_mad(zs, min_hits, mad_scale):
+    """Median range of the points after a MAD outlier filter (the old method)."""
+    zs = np.asarray(zs, dtype=float)
+    if zs.shape[0] < min_hits:
+        return None, int(zs.shape[0])
+    med = float(np.median(zs))
+    mad = float(np.median(np.abs(zs - med)) + 1e-6)
+    zs = zs[np.abs(zs - med) <= mad_scale * mad]
+    if zs.shape[0] < min_hits:
+        return None, int(zs.shape[0])
+    return float(np.median(zs)), int(zs.shape[0])
+
+
+def height_gated_range(zs, min_hits, mad_scale, gap, box_h_px, fy, height_m, band, reject):
+    """Range of the object that the box shows, checked against its known height.
+
+    A box often holds points of more than one thing: the buoy, a buoy behind it
+    when buoys stand in a line, or clutter close to the boat. The median of all
+    points can then land on the wrong one, or between two of them. A buoy class
+    has a known height, so the right range r gives r * box_h_px / fy close to it.
+
+    Split the sorted ranges where neighbors are more than `gap` apart. Of the
+    groups with `min_hits` points whose implied height is inside
+    band = (low, high) times `height_m`, take the one whose implied height is
+    closest to `height_m` (on a log scale). Clutter close to the boat gives a
+    height that is too small, and a buoy behind gives one that is too big.
+    If no group fits, return the median (reject=False) or no range
+    (reject=True). Without a known height, return the median.
+    """
+    old = median_mad(zs, min_hits, mad_scale)
+    if old[0] is None or not height_m or box_h_px <= 0 or fy <= 0:
+        return old
+    zs = np.sort(np.asarray(zs, dtype=float))
+    best = None
+    for g in np.split(zs, np.flatnonzero(np.diff(zs) > gap) + 1):
+        if g.shape[0] < min_hits:
+            continue
+        r = float(np.median(g))
+        ratio = r * box_h_px / fy / height_m
+        if band[0] <= ratio <= band[1]:
+            cost = abs(np.log(ratio))
+            if best is None or cost < best[0]:
+                best = (cost, r, int(g.shape[0]))
+    if best is not None:
+        return best[1], best[2]
+    return (None, old[1]) if reject else old
+
+
 def boat_to_boat(fwd, right, pose_from, pose_to):
     """Object (x forward, y right) seen from the boat at pose_from, expressed
     from the boat at pose_to. Same NED convention as local_to_global."""
@@ -247,6 +295,15 @@ class LidarBboxRangeNode(Node):
             "pad_to", int(bbox_cfg.get("pad_to", 10))).value)
         self.mad_scale = float(self.declare_parameter(
             "mad_scale", float(bbox_cfg.get("mad_scale", 2.0))).value)
+        # Range check with the known object height (see height_gated_range).
+        # object_height_m: visible height above the water per "type" or "type/color".
+        # Empty: the old median for every box.
+        self.object_height = {str(k): float(v) for k, v in
+                              (bbox_cfg.get("object_height_m") or {}).items()}
+        band = bbox_cfg.get("height_band", [0.6, 1.6])
+        self.height_band = (float(band[0]), float(band[1]))
+        self.cluster_gap = float(bbox_cfg.get("cluster_gap", 1.0))
+        self.height_reject = bool(bbox_cfg.get("height_reject", False))
         self.use_camera_info = bool(self.declare_parameter(
             "use_camera_info", bool(cam_cfg.get("use_camera_info", True))).value)
         self.enable_debug = bool(self.declare_parameter("enable_debug", True).value)
@@ -399,21 +456,17 @@ class LidarBboxRangeNode(Node):
         dx, dy = w * ratio / 2.0, h * ratio / 2.0
         return x0 + dx, y0 + dy, x1 - dx, y1 - dy
 
-    def _range_for_bbox(self, uv, z_cam, x0, y0, x1, y1):
+    def _height_for(self, otype, color):
+        return self.object_height.get(f"{otype}/{color}", self.object_height.get(otype))
+
+    def _range_for_bbox(self, uv, z_cam, x0, y0, x1, y1, height_m=None):
         x0e, y0e, x1e, y1e = self._erode(x0, y0, x1, y1, self.erosion)
         if x1e <= x0e or y1e <= y0e:
             return None, 0
         inside = (uv[:, 0] >= x0e) & (uv[:, 0] <= x1e) & (uv[:, 1] >= y0e) & (uv[:, 1] <= y1e)
-        zs = z_cam[inside]
-        if zs.shape[0] < self.min_hits:
-            return None, int(zs.shape[0])
-        med = float(np.median(zs))
-        mad = float(np.median(np.abs(zs - med)) + 1e-6)
-        keep = np.abs(zs - med) <= self.mad_scale * mad
-        zs = zs[keep]
-        if zs.shape[0] < self.min_hits:
-            return None, int(zs.shape[0])
-        return float(np.median(zs)), int(zs.shape[0])
+        return height_gated_range(
+            z_cam[inside], self.min_hits, self.mad_scale, self.cluster_gap,
+            y1 - y0, float(self.K[1, 1]), height_m, self.height_band, self.height_reject)
 
     def _ignores_for(self, msg: ZbboxArray) -> ObjectList:
         """Per-box ignore entries preserving uuids (used when ranging
@@ -472,7 +525,7 @@ class LidarBboxRangeNode(Node):
             obj.confidence = float(box.prob)
             obj.v_x, obj.v_y = 0.0, 0.0
             z_med, nhits = self._range_for_bbox(
-                uv, z_cam, box.x0, box.y0, box.x1, box.y1)
+                uv, z_cam, box.x0, box.y0, box.x1, box.y1, self._height_for(otype, color))
             dbg_hits.append((nhits, z_med, otype))
             self.get_logger().debug(
                 f"[{kind}] box {box.x0},{box.y0},{box.x1},{box.y1} "

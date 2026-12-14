@@ -247,9 +247,52 @@ Three earlier laps on the same day gave about the same false ids for both regist
 - `sim_vision_eval` places the true buoys with the offset between the true boat pose (Gazebo) and the believed pose. A blocking Gazebo service call (GUI markers in a headless run, model tree reload) held the Gazebo pose callback for up to a second. The offset then jumped 1.0 to 1.3 m for 0.3 s, and every obstacle on the map became false at once. The evaluator now skips the offset update when the Gazebo pose is older than 0.25 s.
 - The `map` to `world` transform went out as `world` to `world`, because two transforms shared one header object. RViz could then not place the `map` markers in the stack frame.
 
-The false ids that stay are in front of the register, so both registers get them. The bearing of the detection matches a real buoy, but the LiDAR range is wrong, always too far: `black_1` at 10.3 m was ranged at 31.1 m. When buoys stand in a line, one box holds points of 2 or 3 buoys. The median of all points then falls on the buoy behind, or between two buoys (17 m between buoys at 14 m and 20 m).
+The false ids that stayed came from before the register, so both registers got them. The bearing of the detection matches a real buoy, but the LiDAR range is wrong, always too far: `black_1` at 10.3 m was ranged at 31.1 m. When buoys stand in a line, one box holds points of 2 or 3 buoys. The median of all points then falls on the buoy behind, or between two buoys (17 m between buoys at 14 m and 20 m).
 
-Taking the nearest group of points in the box removes these ghosts in the simulator, but it is wrong on the boat. On the `buoys_turn` bag, 45 % of the green marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns. With the nearest group, the buoy height implied by the box (range × box height / fy) fell from 0.75 m to 0.25 m. The median kept it at the 0.77 m of the boxes where both methods agree. A fix must pick the group whose implied height fits the buoy class. It is not done yet.
+### LiDAR range checked against the buoy height (14 December 2026)
+
+`lidar_bbox_range_node` now checks each range against the known height of the buoy class. A buoy at range r with a box of h pixels has a visible height of r × h / fy. The node splits the LiDAR points of the box into groups at gaps of more than 1 m (`cluster_gap`). Of the groups that give a height inside 0.6 to 1.6 times the known height (`height_band`), it takes the one closest to the known height. If no group fits, it keeps the old median. A class without a known height also keeps the median. The heights are in `bbox.object_height_m` of each `fusion*.yaml`:
+
+| Config | Heights | Source |
+|---|---|---|
+| `fusion_sim.yaml` | marker 1.09 m, round 0.40 m, red round 0.19 m | Gazebo boxes with one group of points, 14 December 2026 |
+| `fusion.yaml`, `fusion_bag.yaml` | red marker 0.90 m, green marker 0.77 m | `buoys_turn` bag, 2307 and 516 boxes where all methods agree |
+
+Round buoys on the boat have no height yet (only 16 good boxes), so they keep the median. On the next bag, take range × box height / fy on round buoy boxes with one group of points, and add the median to `fusion.yaml`.
+
+A first try took the nearest group of points. It removed the ghosts in the simulator, but it was wrong on the boat. In the `buoys_turn` bag, 45 % of the green marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns. The nearest group gave a marker height of 0.25 m instead of 0.77 m.
+
+Results with the height check:
+
+| Data | Median | Height check |
+|---|---|---|
+| `buoys_turn` bag, red markers where the methods disagree (34 boxes) | height 2.15 m (the buoy behind) | 0.95 m (known 0.90 m) |
+| `buoys_turn` bag, green markers where the methods disagree (19 boxes) | 0.63 m | 0.81 m (known 0.77 m) |
+| `buoys_turn` bag, boxes changed | | 53 of 3540 |
+| Sim laps `real` 1, `real` 2, `harsh`: false ids of the new register | 3, 8, 7 | 2, 3, 1 |
+| Same laps: error mean | 0.42, 0.52, 0.61 m | 0.45, 0.43, 0.41 m |
+
+Known limit: if a wave or the image edge cuts the box to about 70 % of the buoy, and a second buoy stands about 1.5 times farther in the same box, the buoy behind fits the height better. `test/test_height_gated_range.py` shows this case.
+
+## Field test of the register
+
+`tools/register_field_compare.py` runs the old and the new register offline on a bag from the boat, on the same detections. There is no ground truth on the water, so it counts what you can check: obstacles shown, and pairs of shown obstacles closer than 1.5 m (probably one buoy shown twice).
+
+1. Put a known number of buoys in the water and write the number down.
+2. Record the detections and the pose while the boat drives past the buoys and turns near them:
+
+   ```
+   ros2 bag record -o register_test /bebblebrox/objects/yolo /usv/state/pose /obj_list_global /sbg/ekf_nav
+   ```
+
+3. Make sure that YOLO runs at its normal rate. The new register shows a buoy only after 2 detections within 0.5 s. In the 13 November bag the recorder lost most detections (91 in 316 s), and the new register showed 2 obstacles.
+4. In `vanttec-dev`, with the workspace sourced, compare the registers:
+
+   ```
+   python3 tools/register_field_compare.py <bag> --buoys <number> --png map.png
+   ```
+
+On the `buoys_turn` bag (8 December 2026), the old register showed up to 44 obstacles at once, with 25 pairs closer than 1.5 m. The new one showed up to 17, with 4 pairs. At the end of the bag, the new register had 7 obstacles in a line and the old one 19. The number of buoys in that test is not known.
 
 ## Check on a real bag (7 December 2026)
 
