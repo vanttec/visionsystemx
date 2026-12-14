@@ -18,7 +18,10 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import Float64
 
-WPS = [(8, 0), (14, -1.5), (20, 1.6), (28, -1.0), (35, -1.0), (45, 0.5), (55, 0.0), (62, 0)]
+# A waypoint counts as reached 2 m before it. Gate 2 gets a lead-in point and a
+# point past the gate, so the boat crosses it straight: with (20, 1.6) alone the
+# boat turned early and dragged gate2_green along the whole lap.
+WPS = [(8, 0), (14, -1.5), (17, 1.6), (23.5, 1.6), (28, -1.0), (35, -1.0), (45, 0.5), (55, 0.0), (62, 0)]
 
 
 def main():

@@ -158,8 +158,60 @@ The INS noise is random in each run, so runs with INS noise vary by about 0.2 m.
 - With the boat still and no added errors, buoys land within 0.1 m. The frames and the geometry are right.
 - Before the `boat` section of `fusion_sim.yaml`, every buoy landed 0.65 m short along the heading: 0.55 m camera offset plus 0.15 m buoy radius. The real `fusion.yaml` still has `camera_position: [0.0, 0.0]`. Measure the camera position from the SBG on the boat.
 - While the boat moves, detections landed about 0.3 m too far forward. `lidar_bbox_range` merged the last 3 scans (0.3 s) as they were, so older points gave longer ranges. The node now moves each scan to the current boat pose from `/usv/state/pose` before it merges them. In one lap each, with ideal vision and no INS noise, the forward bias went from 0.32 m to 0.17 m, the mean detection error from 0.40 m to 0.22 m, and the p95 error from 0.79 m to 0.49 m. 34 % more detections got a range. If no fresh pose arrives, the node merges the scans as before.
-- The INS position drift (0.5 to 1.2 m in a lap) makes the register add a second copy of a buoy when the drift passes `min_obstacle_separation` (1 m).
+- The INS position drift (0.5 to 1.2 m in a lap) made the old register add a second copy of a buoy when the drift passed `min_obstacle_separation` (1 m). The static Kalman register below replaces that parameter.
 - At more than about 20 m, the 16 LiDAR rings often put fewer than `min_hits` points on a 1 m marker. These buoys show "no LiDAR" in the debug image and do not enter the map.
+
+## Static Kalman register (13 December 2026)
+
+`global_obstacle_register_node` keeps one 2D Kalman filter per obstacle, with no velocity. The math is in `usv_missions/src/static_landmark.h`, with unit tests in `usv_missions/test/test_static_landmark.cpp`. A detection joins the nearest obstacle when its Mahalanobis distance is below `gate_chi2` (9.21, 99 % for 2 dimensions). The Mahalanobis distance measures the gap in units of the combined error ellipse. The ellipse grows with range: long along the ray (`sigma_range_per_m`) and narrow across it (`sigma_bearing`). The node now publishes `v_x` and `v_y` as 0, because the buoys do not move.
+
+The detection errors change slowly in time, from INS drift and from range errors that change as the boat approaches. A filter that averages many frames falls behind these errors and then starts duplicate obstacles. So `process_noise` is high (1.0 m²/s) and the filter follows a few frames. `max_variance` (0.16 m², sigma 0.4 m) caps the uncertainty, so a buoy out of view does not get a gate wide enough to take its neighbor.
+
+The first version used a low process noise (0.01 m²/s) and allowed one detection per obstacle per frame. It made 3 times more false obstacles than the old register. One buoy often gives two detections in one frame, and the one-per-frame rule turned the second detection into a new obstacle. The parameters above come from an offline replay of two recorded laps (`real` and `harsh`).
+
+Live laps on `vision_course.sdf`, new and old register on the same detections:
+
+| Profile | Register | Mean error | p95 error | False ids | Max duplicates |
+|---|---|---|---|---|---|
+| `real` | old | 0.57 m | 1.34 m | 21 | 4 |
+| `real` | Kalman | 0.50 m | 1.16 m | 11 | 2 |
+| `harsh` | old | 0.55 m | 1.22 m | 16 | 3 |
+| `harsh` | Kalman | 0.53 m | 1.17 m | 11 | 1 |
+
+Both registers mapped 13 of the 14 buoys that the camera saw in each lap. Neither mapped `blue_1`.
+
+### Confirmation rule
+
+The register publishes an obstacle only after `confirm_hits` detections (2) within `confirm_window` (0.5 s). This is the "min hits" rule of the SORT tracker. Most detector false positives last one frame, so they never reach `/obj_list_global` or `/obj_list`. A tentative obstacle that does not confirm within `tentative_lifetime` (1.0 s) is dropped. Set `confirm_hits` to 1 to turn the rule off.
+
+Live laps, confirmation on, against the old register on the same detections:
+
+| Profile | Register | Mean error | p95 error | False ids | Max duplicates | Buoys mapped |
+|---|---|---|---|---|---|---|
+| `real` | old | 0.46 m | 1.06 m | 11 | 3 | 13 of 14 |
+| `real` | Kalman + confirmation | 0.39 m | 0.93 m | 1 | 0 | 13 of 14 |
+| `harsh` | old | 0.58 m | 1.26 m | 17 | 4 | 13 of 14 |
+| `harsh` | Kalman + confirmation | 0.54 m | 1.17 m | 11 | 2 | 12 of 14 |
+
+A new buoy appears on the map 0.24 s after its first detection on average, and 1.0 s at most (32 buoys). In the `harsh` lap the detector saw `red_round_1` once in the whole lap, so the rule did not publish it. One detection cannot be told apart from a false positive. Most of the remaining `harsh` false ids are real buoys placed more than 1.5 m off, not false positives: stricter rules did not remove them in the replay, and they lost real buoys.
+
+### Test lap fixes (14 December 2026)
+
+Two problems in the test setup affected every lap result above, for the old and the new register alike:
+
+- `blue_1` never reached the map because it sank. The `round_buoy_blue` model in `vanttec_usv_gz` had no hydrodynamics plugin, so it fell without end (z = -1433 m after 60 s). The fix copies the plugin block from the other round buoys.
+- The test autopilot dragged `gate2_green` along the whole lap (45 m). A waypoint counts as reached 2 m before it, so the boat turned before gate 2 and caught the buoy. The buoy then sat 0.6 to 0.9 m in front of the camera and blocked about a third of the image. `tools/sim_lap_autopilot.py` now has a lead-in point at (17, 1.6) and a point past the gate at (23.5, 1.6).
+
+Live laps after both fixes, same detections for both registers:
+
+| Profile | Register | Mean error | p95 error | False ids | Max duplicates | Buoys mapped |
+|---|---|---|---|---|---|---|
+| `real` | old | 0.58 m | 1.30 m | 7 | 5 | 14 of 14 |
+| `real` | Kalman + confirmation | 0.50 m | 1.18 m | 2 | 1 | 14 of 14 |
+| `harsh` | old | 0.55 m | 1.22 m | 7 | 3 | 13 of 14 |
+| `harsh` | Kalman + confirmation | 0.44 m | 0.96 m | 1 | 0 | 13 of 14 |
+
+In the `harsh` lap the detector drew no box on `blue_1`, although the buoy floats and is in view at about 18 m. The `harsh` profile lowers the detection chance of small targets under glare and blur, so this miss is expected. At the end of each lap, every obstacle of the new register is within 1.5 m of a real buoy. The old register keeps 6 (`real`) and 4 (`harsh`) entries away from all buoys.
 
 ## Check on a real bag (7 December 2026)
 
