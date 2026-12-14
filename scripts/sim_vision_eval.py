@@ -87,7 +87,7 @@ class SimVisionEval(Node):
         self.lock = threading.Lock()
         self.gt = {}                # name -> (x, y, z) Gazebo ENU
         self.boat_gt = None         # (x, y, yaw_enu)
-        self.boat_gt_t = 0.0        # time.monotonic() of the last Gazebo pose of the boat
+        self.boat_gt_t = None       # Gazebo sim time [s] of the last pose of the boat
         self.pose = None            # Pose2D, NED
         self.offset = None          # Gazebo position of the NED origin (x, y), smoothed
         self.offset0 = None
@@ -208,7 +208,8 @@ class SimVisionEval(Node):
             self.gt = gt
             if boat:
                 self.boat_gt = boat
-                self.boat_gt_t = time.monotonic()
+                st = msg.header.stamp
+                self.boat_gt_t = st.sec + st.nsec * 1e-9 if msg.HasField("header") else None
 
     def on_pose(self, msg: Pose2D):
         with self.lock:
@@ -221,10 +222,13 @@ class SimVisionEval(Node):
             if self.boat_gt is None:
                 return
             # A blocking Gazebo service call (GUI markers, model tree) can hold the
-            # Gazebo pose callback for a second. The true pose is then stale, and
+            # Gazebo pose callback for a second, and the held poses then arrive
+            # all at once. The true pose is then older than the believed pose, and
             # true minus believed jumps by the boat speed times the delay. The INS
-            # error itself changes slowly, so skip the sample.
-            if time.monotonic() - self.boat_gt_t > 0.25:
+            # error itself changes slowly, so skip the sample. Compare the Gazebo
+            # stamp with the sim clock: the arrival time is not enough.
+            now_sim = self.get_clock().now().nanoseconds * 1e-9
+            if self.boat_gt_t is None or abs(now_sim - self.boat_gt_t) > 0.25:
                 return
             # NED (x north, y east) -> ENU (x east, y north)
             sample = (self.boat_gt[0] - msg.y, self.boat_gt[1] - msg.x)

@@ -244,10 +244,12 @@ The new register had fewer false ids, fewer duplicates and a lower error in each
 
 Three earlier laps on the same day gave about the same false ids for both registers (10 against 9, 7 against 13, 7 against 4). The evaluator caused most of them:
 
-- `sim_vision_eval` places the true buoys with the offset between the true boat pose (Gazebo) and the believed pose. A blocking Gazebo service call (GUI markers in a headless run, model tree reload) held the Gazebo pose callback for up to a second. The offset then jumped 1.0 to 1.3 m for 0.3 s, and every obstacle on the map became false at once. The evaluator now skips the offset update when the Gazebo pose is older than 0.25 s.
+- `sim_vision_eval` places the true buoys with the offset between the true boat pose (Gazebo) and the believed pose. A blocking Gazebo service call (GUI markers in a headless run, model tree reload) held the Gazebo pose callback for up to a second. The offset then jumped 1.0 to 1.3 m for 0.3 s, and every obstacle on the map became false at once. The held poses arrive all at once afterwards, so their arrival time looks fresh. The evaluator now skips the offset update when the Gazebo stamp of the boat pose differs from the sim clock by more than 0.25 s. With this check the largest offset step in a lap is 0.33 m.
 - The `map` to `world` transform went out as `world` to `world`, because two transforms shared one header object. RViz could then not place the `map` markers in the stack frame.
 
 The false ids that stayed came from before the register, so both registers got them. The bearing of the detection matches a real buoy, but the LiDAR range is wrong, always too far: `black_1` at 10.3 m was ranged at 31.1 m. When buoys stand in a line, one box holds points of 2 or 3 buoys. The median of all points then falls on the buoy behind, or between two buoys (17 m between buoys at 14 m and 20 m).
+
+With the stamp check, the height check below, and the color fix, 3 more laps gave these false ids: new register 6, 1 and 1, old register 12, 9 and 6. In each lap one false id of the new register sits near north 1.8 m, east 40 m, about 3.3 m from `blue_1`. Its cause is not known yet.
 
 ### LiDAR range checked against the buoy height (14 December 2026)
 
@@ -256,18 +258,18 @@ The false ids that stayed came from before the register, so both registers got t
 | Config | Heights | Source |
 |---|---|---|
 | `fusion_sim.yaml` | marker 1.09 m, round 0.40 m, red round 0.19 m | Gazebo boxes with one group of points, 14 December 2026 |
-| `fusion.yaml`, `fusion_bag.yaml` | red marker 0.90 m, green marker 0.77 m | `buoys_turn` bag, 2307 and 516 boxes where all methods agree |
+| `fusion.yaml`, `fusion_bag.yaml` | green marker 0.90 m, red marker 0.77 m | `buoys_turn` bag, 2307 and 516 boxes where all methods agree |
 
 Round buoys on the boat have no height yet (only 16 good boxes), so they keep the median. On the next bag, take range × box height / fy on round buoy boxes with one group of points, and add the median to `fusion.yaml`.
 
-A first try took the nearest group of points. It removed the ghosts in the simulator, but it was wrong on the boat. In the `buoys_turn` bag, 45 % of the green marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns. The nearest group gave a marker height of 0.25 m instead of 0.77 m.
+A first try took the nearest group of points. It removed the ghosts in the simulator, but it was wrong on the boat. In the `buoys_turn` bag, 45 % of the red marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns. The nearest group gave a marker height of 0.25 m instead of 0.77 m.
 
 Results with the height check:
 
 | Data | Median | Height check |
 |---|---|---|
-| `buoys_turn` bag, red markers where the methods disagree (34 boxes) | height 2.15 m (the buoy behind) | 0.95 m (known 0.90 m) |
-| `buoys_turn` bag, green markers where the methods disagree (19 boxes) | 0.63 m | 0.81 m (known 0.77 m) |
+| `buoys_turn` bag, green markers where the methods disagree (34 boxes) | height 2.15 m (the buoy behind) | 0.95 m (known 0.90 m) |
+| `buoys_turn` bag, red markers where the methods disagree (19 boxes) | 0.63 m | 0.81 m (known 0.77 m) |
 | `buoys_turn` bag, boxes changed | | 53 of 3540 |
 | Sim laps `real` 1, `real` 2, `harsh`: false ids of the new register | 3, 8, 7 | 2, 3, 1 |
 | Same laps: error mean | 0.42, 0.52, 0.61 m | 0.45, 0.43, 0.41 m |
@@ -292,7 +294,18 @@ Known limit: if a wave or the image edge cuts the box to about 70 % of the buoy,
    python3 tools/register_field_compare.py <bag> --buoys <number> --png map.png
    ```
 
-On the `buoys_turn` bag (8 December 2026), the old register showed up to 44 obstacles at once, with 25 pairs closer than 1.5 m. The new one showed up to 17, with 4 pairs. At the end of the bag, the new register had 7 obstacles in a line and the old one 19. The number of buoys in that test is not known.
+On the `buoys_turn` bag (8 December 2026) the camera video shows 2 buoys: a green marker in open water and a red marker at the tip of the pier. The red marker left the water at about 300 s. From 224 s to 284 s the boat pushed against the green marker. The bag was played into the real C++ nodes (the new one from develop, the old one built from before 13 December 2026), and the tool gave the same counts within one obstacle:
+
+| Register | Obstacles ever shown | Most shown at once | Of those, more than 3 m from both buoys | Most pairs closer than 1.5 m |
+|---|---|---|---|---|
+| new | 82 | 17 | 13 | 4 |
+| old | 203 | 44 | 35 | 25 |
+
+The new register shows about 2.6 times fewer wrong obstacles, but both are far from the 2 real buoys. The main error on the boat is in the detections, not in the register. In the video the YOLO boxes often sit next to the buoy, as if they lag the image, and the LiDAR then ranges the water or the shore. Detections closer than 6 m still spread 2 to 3 m.
+
+### Red and green markers were swapped (fixed 14 December 2026)
+
+`map_yolo_label` in `lidar_bbox_range_node.py` gave class 4 (`green_pole`) the red color and class 6 (`red_pole`) the green color, since 26 September 2026. `beeblebrox.cpp` and `config/yolo_models.yaml` have the right order. The `buoys_turn` video shows it: class 4 boxes are on the green marker. The simulator had the same swap in the labels of `marker_buoy_port` (red) and `marker_buoy_starboard` (green), so the simulator did not show the problem. Both are fixed. `test/test_label_map.py` checks the map against the class names. Bags recorded before the fix carry swapped marker colors in `/bebblebrox/objects/yolo` and `/obj_list_global`.
 
 ## Check on a real bag (7 December 2026)
 

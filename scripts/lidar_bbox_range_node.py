@@ -50,8 +50,11 @@ from ament_index_python import get_package_share_directory
 # to match the shapes type vocabulary) ---
 def map_yolo_label(label: int):
     mapping = {
+        # Same order as class_names in config/yolo_models.yaml (CORE model).
+        # 4 green_pole -> green (1), 6 red_pole -> red (0). Before 14 Dec 2026
+        # these two were swapped (test/test_label_map.py checks this now).
         0: (4, "round"), 1: (2, "round"), 2: (4, "marker"), 3: (1, "round"),
-        4: (0, "marker"), 5: (0, "round"), 6: (1, "marker"), 7: (3, "round"),
+        4: (1, "marker"), 5: (0, "round"), 6: (0, "marker"), 7: (3, "round"),
         8: (2, "square"), 9: (2, "triangle"),
         10: (1, "circle"), 11: (1, "plus"),
         12: (1, "square"), 13: (1, "triangle"),
