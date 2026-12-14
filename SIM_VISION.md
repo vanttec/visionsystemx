@@ -227,6 +227,21 @@ Live laps after both fixes, same detections for both registers:
 
 In the `harsh` lap the detector drew no box on `blue_1`, although the buoy floats and is in view at about 18 m. The `harsh` profile lowers the detection chance of small targets under glare and blur, so this miss is expected. At the end of each lap, every obstacle of the new register is within 1.5 m of a real buoy. The old register keeps 6 (`real`) and 4 (`harsh`) entries away from all buoys.
 
+### Laps on vanttec_usv_gz develop (14 December 2026)
+
+These laps used the merged `develop` branch of `vanttec_usv_gz`, the rebuilt `usv-gz` image, and `ins_noise:=true`. Both registers ran side by side on the same detections.
+
+| Lap | Register | Mapped | False ids | Max dup | Error mean | Error p95 | INS drift |
+|---|---|---|---|---|---|---|---|
+| `real` 1 | new | 14 / 14 | 10 | 1 | 0.48 m | 1.06 m | 0.28 m |
+| `real` 1 | old | 14 / 14 | 9 | 6 | 0.55 m | 1.19 m | 0.33 m |
+| `real` 2 | new | 14 / 14 | 7 | 2 | 0.48 m | 1.02 m | 0.50 m |
+| `real` 2 | old | 14 / 14 | 13 | 9 | 0.56 m | 1.23 m | 0.50 m |
+| `harsh` | new | 13 / 14 | 7 | 0 | 0.43 m | 1.20 m | 0.58 m |
+| `harsh` | old | 13 / 14 | 4 | 2 | 0.46 m | 1.30 m | 0.62 m |
+
+The new register had a lower error and fewer duplicates in each lap. The false ids were about the same for both registers, so the lower count of the laps above (2 against 7) did not repeat here. A false id is an obstacle that was more than 1.5 m from every buoy at some time. With 0.3 to 0.6 m of INS drift and buoys that drift, both registers reach that limit. The offline replay of `real` 1 gave the same picture: 19 obstacles created against 25, 5 false ids each, max dup 0 against 6, p95 error 0.84 m against 1.24 m. In `harsh`, the detector did not box `blue_1`, as before.
+
 ## Check on a real bag (7 December 2026)
 
 `tools/bag_compensation_check.py` runs the scan motion compensation on a real bag. It needs no ground truth. It has two tests:
