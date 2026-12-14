@@ -233,14 +233,23 @@ These laps used the merged `develop` branch of `vanttec_usv_gz`, the rebuilt `us
 
 | Lap | Register | Mapped | False ids | Max dup | Error mean | Error p95 | INS drift |
 |---|---|---|---|---|---|---|---|
-| `real` 1 | new | 14 / 14 | 10 | 1 | 0.48 m | 1.06 m | 0.28 m |
-| `real` 1 | old | 14 / 14 | 9 | 6 | 0.55 m | 1.19 m | 0.33 m |
-| `real` 2 | new | 14 / 14 | 7 | 2 | 0.48 m | 1.02 m | 0.50 m |
-| `real` 2 | old | 14 / 14 | 13 | 9 | 0.56 m | 1.23 m | 0.50 m |
-| `harsh` | new | 13 / 14 | 7 | 0 | 0.43 m | 1.20 m | 0.58 m |
-| `harsh` | old | 13 / 14 | 4 | 2 | 0.46 m | 1.30 m | 0.62 m |
+| `real` 1 | new | 14 / 14 | 3 | 0 | 0.42 m | 0.95 m | 0.50 m |
+| `real` 1 | old | 14 / 14 | 9 | 5 | 0.49 m | 1.10 m | 0.47 m |
+| `real` 2 | new | 14 / 14 | 8 | 0 | 0.52 m | 1.19 m | 0.25 m |
+| `real` 2 | old | 14 / 14 | 13 | 5 | 0.59 m | 1.32 m | 0.23 m |
+| `harsh` | new | 13 / 14 | 7 | 1 | 0.61 m | 1.33 m | 0.30 m |
+| `harsh` | old | 13 / 14 | 16 | 5 | 0.67 m | 1.38 m | 0.29 m |
 
-The new register had a lower error and fewer duplicates in each lap. The false ids were about the same for both registers, so the lower count of the laps above (2 against 7) did not repeat here. A false id is an obstacle that was more than 1.5 m from every buoy at some time. With 0.3 to 0.6 m of INS drift and buoys that drift, both registers reach that limit. The offline replay of `real` 1 gave the same picture: 19 obstacles created against 25, 5 false ids each, max dup 0 against 6, p95 error 0.84 m against 1.24 m. In `harsh`, the detector did not box `blue_1`, as before.
+The new register had fewer false ids, fewer duplicates and a lower error in each lap. In `harsh`, the detector did not box `blue_1`, as before.
+
+Three earlier laps on the same day gave about the same false ids for both registers (10 against 9, 7 against 13, 7 against 4). The evaluator caused most of them:
+
+- `sim_vision_eval` places the true buoys with the offset between the true boat pose (Gazebo) and the believed pose. A blocking Gazebo service call (GUI markers in a headless run, model tree reload) held the Gazebo pose callback for up to a second. The offset then jumped 1.0 to 1.3 m for 0.3 s, and every obstacle on the map became false at once. The evaluator now skips the offset update when the Gazebo pose is older than 0.25 s.
+- The `map` to `world` transform went out as `world` to `world`, because two transforms shared one header object. RViz could then not place the `map` markers in the stack frame.
+
+The false ids that stay are in front of the register, so both registers get them. The bearing of the detection matches a real buoy, but the LiDAR range is wrong, always too far: `black_1` at 10.3 m was ranged at 31.1 m. When buoys stand in a line, one box holds points of 2 or 3 buoys. The median of all points then falls on the buoy behind, or between two buoys (17 m between buoys at 14 m and 20 m).
+
+Taking the nearest group of points in the box removes these ghosts in the simulator, but it is wrong on the boat. On the `buoys_turn` bag, 45 % of the green marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns. With the nearest group, the buoy height implied by the box (range × box height / fy) fell from 0.75 m to 0.25 m. The median kept it at the 0.77 m of the boxes where both methods agree. A fix must pick the group whose implied height fits the buoy class. It is not done yet.
 
 ## Check on a real bag (7 December 2026)
 
