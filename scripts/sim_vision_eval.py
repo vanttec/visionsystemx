@@ -87,6 +87,7 @@ class SimVisionEval(Node):
         self.lock = threading.Lock()
         self.gt = {}                # name -> (x, y, z) Gazebo ENU
         self.boat_gt = None         # (x, y, yaw_enu)
+        self.boat_gt_t = 0.0        # time.monotonic() of the last Gazebo pose of the boat
         self.pose = None            # Pose2D, NED
         self.offset = None          # Gazebo position of the NED origin (x, y), smoothed
         self.offset0 = None
@@ -207,6 +208,7 @@ class SimVisionEval(Node):
             self.gt = gt
             if boat:
                 self.boat_gt = boat
+                self.boat_gt_t = time.monotonic()
 
     def on_pose(self, msg: Pose2D):
         with self.lock:
@@ -217,6 +219,12 @@ class SimVisionEval(Node):
             self.last_pose_t = t
             self.pose = msg
             if self.boat_gt is None:
+                return
+            # A blocking Gazebo service call (GUI markers, model tree) can hold the
+            # Gazebo pose callback for a second. The true pose is then stale, and
+            # true minus believed jumps by the boat speed times the delay. The INS
+            # error itself changes slowly, so skip the sample.
+            if time.monotonic() - self.boat_gt_t > 0.25:
                 return
             # NED (x north, y east) -> ENU (x east, y north)
             sample = (self.boat_gt[0] - msg.y, self.boat_gt[1] - msg.x)
@@ -324,7 +332,7 @@ class SimVisionEval(Node):
         if self.pose is not None:
             # world (NED) -> base_link (FRD) from the believed pose, to draw the LiDAR cloud
             b = TransformStamped()
-            b.header = t.header
+            b.header.stamp = t.header.stamp     # not b.header = t.header: that shares one object
             b.header.frame_id, b.child_frame_id = "world", "base_link"
             b.transform.translation.x, b.transform.translation.y = self.pose.x, self.pose.y
             b.transform.rotation.z = math.sin(self.pose.theta / 2)
