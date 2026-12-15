@@ -57,6 +57,7 @@ def generate_launch_description():
             {'video_topic': '/bebblebrox/video'},
             {'output_topic': '/yolo/detections'},
             {'threshold': 0.2},
+            {'image_queue_depth': 1},   # newest frame only: depth 10 added 0.3 s
         ],
         # ros debug printing
         arguments=[
