@@ -39,15 +39,6 @@ bbox:
   erosion_ratio: 0.10     # shrink each bbox side by 10% to reject background
   pad_to: 10              # pad ObjectList to N entries like beeblebrox objs2markers
   mad_scale: 2.0          # outlier rejection: |z - median| > mad_scale * MAD
-  # Range check with the known height (lidar_bbox_range_node height_gated_range).
-  # Visible height above the water, measured on the buoys_turn bag (range x box
-  # height / fy, boxes where all methods agree): green marker 0.90 m (2307 boxes),
-  # red marker 0.77 m (516 boxes). Round buoys are not set (too few boxes, 16):
-  # they keep the median. Keys: "type" or "type/color" (color 0 red, 1 green).
-  object_height_m: {marker/0: 0.77, marker/1: 0.90}
-  height_band: [0.6, 1.6]   # accepted implied height, times object_height_m
-  cluster_gap: 1.0          # [m] gap between sorted ranges that starts a new group
-  height_reject: false      # true: no range if no group fits; false: old median
 
 sync:
   slop: 0.10              # [s] informational; node uses latest-cloud cache, not exact sync
