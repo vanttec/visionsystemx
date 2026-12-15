@@ -10,6 +10,7 @@
 
 #include "yolo_tensorrt.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <limits>
@@ -275,11 +276,16 @@ public:
         // initialize image transport
         this->it = std::make_shared<image_transport::ImageTransport>(this->shared_from_this());
 
-        // subscriber to the raw video topic
+        // subscriber to the raw video topic.
+        // Queue of 1: YOLO (17-25 Hz) is slower than the camera (31 fps), so a
+        // longer queue stays full and every frame waits for the frames ahead of
+        // it. Jetson replay, 2026-12-15: depth 10 -> 0.345 s from frame to boxes,
+        // depth 1 -> 0.053 s, same rate and boxes.
+        const int64_t queue_depth = this->declare_parameter<int64_t>("image_queue_depth", 1);
         this->is = std::make_shared<image_transport::Subscriber>(
             it->subscribe(
                 video_topic,
-                10,
+                static_cast<uint32_t>(std::max<int64_t>(1, queue_depth)),
                 std::bind(&YoloDetector::frame, this, _1)
             )
         );
