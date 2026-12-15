@@ -249,7 +249,7 @@ Three earlier laps on the same day gave about the same false ids for both regist
 
 The false ids that stay are in front of the register, so both registers get them. The bearing of the detection matches a real buoy, but the LiDAR range is wrong, always too far: `black_1` at 10.3 m was ranged at 31.1 m. When buoys stand in a line, one box holds points of 2 or 3 buoys. The median of all points then falls on the buoy behind, or between two buoys (17 m between buoys at 14 m and 20 m).
 
-With the stamp check and the color fix, 3 more laps gave these false ids: new register 6, 1 and 1, old register 12, 9 and 6. These laps also ran the height check that was removed later (see below). In each lap one false id of the new register sits near north 1.8 m, east 40 m, about 3.3 m from `blue_1`. Its cause is not known yet.
+With the stamp check and the color fix, 3 more laps gave these false ids: new register 6, 1 and 1, old register 12, 9 and 6. These laps also ran the height check that was removed later (see below). In each lap one false id of the new register sits near north 1.8 m, east 40 m, about 3.3 m from `blue_1`. The next section explains it.
 
 ### LiDAR range against the buoy height (tried, removed 15 December 2026)
 
@@ -260,6 +260,19 @@ A range check against the known buoy height was merged on 14 December 2026 and r
 - The wrong ranges come mostly from boxes that lag the buoy. The fix belongs in the detection delay.
 
 Taking the nearest group of points in the box is also wrong on the boat. On the `buoys_turn` bag, 45 % of the red marker boxes hold about 8 points at 1.4 to 7 m in front of the buoy (about 59 points), at buoy height. They are not water returns.
+
+### The false obstacle near blue_1 (15 December 2026)
+
+The false obstacle near north 1.8 m, east 40 m is a LiDAR range error. In a lap on 15 December 2026 (median range, after the height check was removed), it came from boxes on `obstacle_yellow_2`, a small round buoy 12.4 m away, ranged at 24 to 25 m. At 12 m the VLP-16 beams are about 0.4 m apart, so they almost miss a buoy that small. The points in its box come from `blue_1` behind it, and the median falls on `blue_1`. Two such detections in a row confirm an obstacle, and it stays for up to 30 s (`tracking_lifetime`). The same happens on the boat with any detector, because the cause is the LiDAR, not the boxes.
+
+A stricter confirmation rule was tested and not used. The recorded detections of 13 laps were replayed through the register with 3 detections in 0.5 s instead of 2:
+
+| Rule | False ids, 13 laps | Real buoys missed (laps `harsh`) | `buoys_turn` bag, most shown at once |
+|---|---|---|---|
+| 2 detections (current) | 39 | 0 | 17 |
+| 3 detections | 29 | 4 | 12 |
+
+A missed buoy is worse than an extra obstacle 3 m from a real one, so `confirm_hits` stays at 2.
 
 ## Field test of the register
 
