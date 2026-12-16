@@ -44,9 +44,8 @@ sync:
   slop: 0.10              # [s] informational; node uses latest-cloud cache, not exact sync
 
 # Objects are reported from the boat reference point (the SBG), not from the
-# camera. TODO: measure the camera position from the SBG on the boat. With
-# [0, 0] every buoy lands short by that distance along the heading (seen in
-# the simulator: 0.55 m camera offset + 0.15 m buoy radius = 0.65 m).
+# camera. A wrong camera_position makes every buoy land short or long by the
+# error along the heading.
 boat:
   camera_position: [0.74, 0.0]   # camera from the SBG, x forward, y right [m]. Tape, 2026-12-08 (lens 0.115 m above the SBG)
   surface_to_center_m: 0.0       # ~0.15 for 0.3 m buoys: LiDAR hits the front face
